@@ -441,8 +441,7 @@ function v571Reject(symbol: string, reason: FeedReject) {
   const row = v571Feed.get(symbol);
   if (row) row.rejected[reason]++;
 }
-function v571Diagnostics() {
-  const now = Date.now();
+function v571Diagnostics(now = Date.now()) {
   const symbols = V571_SYMBOLS.map(symbol => {
     const row = v571Feed.get(symbol)!;
     const received = receivedCount.get(symbol) || 0;
@@ -463,10 +462,7 @@ function v571Diagnostics() {
     awaitingDisposition: symbols.reduce((n,s)=>n+s.awaitingDisposition,0), symbols,
     note: "Process-local counters reset on restart. Awaiting disposition includes queued/in-flight ticks, not SQL backlog. Silence is not a verified candle gap or session fault." };
 }
-function v571QuickDiagnostics() {
-  const { symbols, ...summary } = v571Diagnostics();
-  return summary;
-}
+
 
 // V5.7.2: bounded observations of durable accepted tick buckets, not SQL gaps.
 const V572_RECENT_LIMIT = 10;
@@ -579,8 +575,7 @@ function v574Session(symbol: string, at: number) {
   const dailyBreak = futures && ["Mon", "Tue", "Wed", "Thu"].includes(day ?? "") && minute >= 1020 && minute < 1080;
   return { state: weekend || dailyBreak ? "POTENTIAL_SESSION_CLOSED" : "SCHEDULE_UNKNOWN", profile, verified: false };
 }
-function v574Diagnostics(full = false, now = Date.now()) {
-  const feed = v573Diagnostics(true, now);
+function v574Diagnostics(full = false, now = Date.now(), feed = v573Diagnostics(true, now)) {
   const counts = { potentialSessionClosed: 0, expectedOpen: 0, scheduleUnknown: 0 };
   // Cache local-time classification by minute and profile for this request only.
   const cache = new Map<string, ReturnType<typeof v574Session>>();
@@ -601,15 +596,12 @@ function v574Diagnostics(full = false, now = Date.now()) {
 }
 
 // V5.7.5: passive summary; statuses are diagnostic, never a trading gate.
-function v575Integrity(full = false, now = Date.now()) {
-  const feed = v571Diagnostics();
-  const gaps = v572Diagnostics(true, now);
-  const sessions = v574Diagnostics(true, now);
+function v575Integrity(full = false, now = Date.now(), feed = v571Diagnostics(now), gaps = v572Diagnostics(true, now), sessions = v574Diagnostics(true, now)) {
   const wal = v56Diagnostics();
   const sql = dbSqlLatencyDiagnostics();
   type Status = "OK" | "WARNING" | "CRITICAL" | "UNKNOWN";
   const symbols = feed.symbols.map((s, i) => {
-    const observed = ("symbols" in gaps ? gaps.symbols.find(row => row.symbol === s.symbol)?.frames : undefined) ?? [];
+    const observed = ("symbols" in gaps ? gaps.symbols?.find(row => row.symbol === s.symbol)?.frames : undefined) ?? [];
     const session = sessions.symbols?.[i];
     const reasons = (session?.gaps ?? []).reduce((a,g) => { a[g.classification]++; return a; }, { NO_PROVIDER_TICKS: 0, TICKS_REJECTED: 0, WAL_PENDING: 0, UNKNOWN: 0 });
     const missing = observed.reduce((n,r)=>n+(r.ongoingMissingSlots ?? 0),0);
@@ -625,6 +617,29 @@ function v575Integrity(full = false, now = Date.now()) {
   for (const s of symbols) counts[s.status]++;
   const status: Status = walStatus === "CRITICAL" ? "CRITICAL" : !liveRatesConnected || walStatus === "WARNING" || sqlStatus === "WARNING" || counts.WARNING > 0 ? "WARNING" : "UNKNOWN";
   return { version:"5.7.5-passive-health-integrity", generatedAt:now, status, scope:feed.scope, combinations:gaps.combinations, observedCombinations:gaps.observedCombinations, counts, connected:liveRatesConnected, sessionCounts:sessions.counts, providerCalendarVerified:false, wal:{status:walStatus,...wal}, sql:{status:sqlStatus,backlog,lastDbSuccessAt,successAgeMs:sqlAge,failedDbWrites,consecutiveDbFailures,historyPaused:HISTORY_PAUSED,probeOnce:DB_PROBE_ONCE,...sql}, databaseIntegrity:"UNKNOWN", ...(full ? {symbols} : {}), note:"Process-local evidence only. Historical and ongoing gaps include unverified session closures; OK per symbol is not SQL completeness. Global status cannot be OK before database verification. Thresholds are provisional; no trading gate or extra I/O." };
+}
+
+// V5.8.2.2: one synchronous, request-local diagnostic snapshot; no extra I/O.
+function v582HealthDiagnostics(full: boolean) {
+  const started = performance.now();
+  const now = Date.now();
+  const feed = v571Diagnostics(now);
+  const gaps = v572Diagnostics(true, now);
+  const classification = v573Diagnostics(true, now);
+  const sessions = v574Diagnostics(true, now, classification);
+  const integrity = v575Integrity(full, now, feed, gaps, sessions);
+  function summary<T extends { symbols?: unknown }>(value: T) {
+    const { symbols, ...rest } = value;
+    return rest;
+  }
+  return {
+    v571Feed: full ? feed : summary(feed),
+    v572Gaps: full ? gaps : ("symbols" in gaps ? summary(gaps) : gaps),
+    v573Classification: full ? classification : summary(classification),
+    v574Sessions: full ? sessions : summary(sessions),
+    v575Integrity: integrity,
+    v582Performance: { version: "5.8.2.2", diagnosticMs: Math.round((performance.now() - started) * 1000) / 1000, classificationRuns: 1, sessionRuns: 1 },
+  };
 }
 
 let failedDbWrites = 0;
@@ -1452,14 +1467,14 @@ const server=http.createServer((req,res)=>{
   }
   if(url.pathname==="/health/quick") {
     res.writeHead(200,{"Content-Type":"application/json","Cache-Control":"no-store"});
-    res.end(JSON.stringify({ok:true,buildTag:"fx-v5.8.2-sql-health-integration-20261201",v571Feed:v571QuickDiagnostics(),v572Gaps:v572Diagnostics(),v573Classification:v573Diagnostics(),v574Sessions:v574Diagnostics(),v575Integrity:v575Integrity(),v582SqlVerification:v582Audit.snapshot(),freshStart:FRESH_START,freshStartAt:FRESH_START?FRESH_START_AT:null,connected:liveRatesConnected,historyPaused:HISTORY_PAUSED,dbProbeOnce:DB_PROBE_ONCE,dbProbeAttempted,dbProbeSucceeded,dbWriting,
+    res.end(JSON.stringify({ok:true,buildTag:"fx-v5.8.2.2-health-performance-20261202",...v582HealthDiagnostics(false),v582SqlVerification:v582Audit.snapshot(),freshStart:FRESH_START,freshStartAt:FRESH_START?FRESH_START_AT:null,connected:liveRatesConnected,historyPaused:HISTORY_PAUSED,dbProbeOnce:DB_PROBE_ONCE,dbProbeAttempted,dbProbeSucceeded,dbWriting,
       pendingRows:pending.size,retryChunks:retryChunks.length,recoveryMaxBatches:RECOVERY_MAX_BATCHES,recoveryNewRows:RECOVERY_NEW_ROWS,recoveryCheckpointGroups,recoveryCheckpointSaved,acceleratedDrainSchedules,lastBacklogDrainAt,flushDueAt,dbDrainMs:DB_DRAIN_MS,
       v5LastFrozenRows,v5LastCommittedRows,v5TotalFrozenRows,v5TotalCommittedRows,v5BacklogLimitedFlushes,adaptiveChunkRows,lastDbBatchRows,lastDbCheckpointMs,dbRetryRows:retryChunks.reduce((n,c)=>n+c.length,0),dbBacklogRows:pending.size+retryChunks.reduce((n,c)=>n+c.length,0),liveCandles:liveCandleEngine.size,
       successfulDbWrites,failedDbWrites,lastDbSqlMs,lastDbSuccessAt,sqlLatency:dbSqlLatencyDiagnostics(),v53Latency:v53LatencyDiagnostics(),v54Diagnostics:v54Diagnostics(),v55Diagnostics:v55Diagnostics(),v56Diagnostics:v56Diagnostics(),dbPoolConfig,prismaErrorCounts,lastPrismaError,btcFeed:{lastPriceArrivalAt:lastBtcPriceArrivalAt,silenceMs:lastBtcPriceArrivalAt===null?null:Date.now()-lastBtcPriceArrivalAt,reconnectCount:btcSilenceReconnects,gapEvents:btcGapEvents,missingM1Slots:btcMissingM1Slots,missingM5Slots:btcMissingM5Slots},
       walBytes,walSequence,walRecoveredTicks,lastWalSyncMs,
       checkpointAt:queueCheckpointAt,checkpointBytes:queueCheckpointBytes}));return;
   }
-  if(url.pathname==="/health"){res.writeHead(200,{"Content-Type":"application/json","Cache-Control":"no-store"});res.end(JSON.stringify({ok:true,mode:"MASTER_150",v571Feed:v571Diagnostics(),v572Gaps:v572Diagnostics(true),v573Classification:v573Diagnostics(true),v574Sessions:v574Diagnostics(true),v575Integrity:v575Integrity(true),v582SqlVerification:v582Audit.snapshot(),freshStart:FRESH_START,freshStartAt:FRESH_START?FRESH_START_AT:null,connected:liveRatesConnected,historyPaused:HISTORY_PAUSED,configured:PROVIDER_INSTRUMENTS.length,providerSubscriptions:providerSubscriptions(),forexSlashSubscriptions,diagnostics:{rawEventCounts:Object.fromEntries(rawEventCounts),rawSymbolCounts:Object.fromEntries(rawSymbolCounts),rawMessageShapes:Object.fromEntries(rawMessageShapes),lastRateAt,lastConnectAt,lastDisconnectAt},clients:totalClients(),receivedSymbols:Object.keys(latestTicks).length,latestTicks,dbWriting,dbPending:[...new Set([...pending.values()].map(b=>b.symbol))],dbPendingRows:pending.size,dbRetryRows:retryChunks.reduce((n,c)=>n+c.length,0),durableQueue:{directory:QUEUE_DIR,checkpointAt:queueCheckpointAt,checkpointBytes:queueCheckpointBytes,lastCheckpointMs:lastQueueCheckpointMs,maxCheckpointMs:maxQueueCheckpointMs,slowCheckpoints:slowQueueCheckpoints,recoveredRows:queueRecoveredRows,walBytes,walSequence,walRecoveredTicks,lastWalSyncMs,fatalError:queueFatalError},dbMetrics:{version:"5.6-async-wal",v5BacklogFreezeCap:V5_BACKLOG_FREEZE_CAP,v5FreezeShare:V5_FREEZE_SHARE,v5PreviousCommittedRows,v5LastFrozenRows,v5LastCommittedRows,v5TotalFrozenRows,v5TotalCommittedRows,v5BacklogLimitedFlushes,v4HistoryPriority:V4_HISTORY_PRIORITY,v4DualWriter:V4_DUAL_WRITER,historyPaused:HISTORY_PAUSED,dbProbeOnce:DB_PROBE_ONCE,dbProbeAttempted,dbProbeSucceeded,v4LiveInFlight,v4HistoryInFlight,v4LiveCommitted,v4HistoryCommitted,v4ConflictDeferrals,v4WriterErrors,dbDrainMs:DB_DRAIN_MS,dbDrainBacklogRows:DB_DRAIN_BACKLOG_ROWS,drainSchedules,acceleratedDrainSchedules,lastBacklogDrainAt,flushDueAt,recoveryCheckpointGroups,recoveryCheckpointSaved,v4RecentWindowMs:V4_RECENT_WINDOW_MS,v4HistoryQuota:V4_HISTORY_QUOTA,priorityLiveWrites,historyWrites,dbSqlStartedAt,dbSqlAgeMs:dbSqlStartedAt===null?null:Date.now()-dbSqlStartedAt,dbSqlRowsInFlight,dbFlushStartedAt,dbFlushAgeMs:dbFlushStartedAt===null?null:Date.now()-dbFlushStartedAt,flushMs:DB_FLUSH_MS,chunkRows:DB_CHUNK_ROWS,adaptiveChunkRows,slowDbBatches,adaptiveReductions,adaptiveIncreases,successfulDbWrites,failedDbWrites,consecutiveDbFailures,lastDbWriteMs,lastDbSqlMs,lastDbCheckpointMs,maxDbSqlMs,lastDbBatchRows,lastDbBatchAt,lastDbSuccessAt,lastDbFailureAt,sqlLatency:dbSqlLatencyDiagnostics(),v53Latency:v53LatencyDiagnostics(),v54Diagnostics:v54Diagnostics(),v55Diagnostics:v55Diagnostics(),v56Diagnostics:v56Diagnostics(),dbPoolConfig,prismaErrorCounts,lastPrismaError,shutdownFlushFailed},ingestionDiagnostics:ingestionDiagnostics(),ohlcMetrics:{staleTicksRejected,staleTicksBySymbol:Object.fromEntries(staleTicksBySymbol),acceptedTicksBySymbol:Object.fromEntries(acceptedTicksBySymbol),invalidTimestampsRejected,futureTimestampsRejected,invalidPricesRejected,activeCandles:[...pending.values()].filter(b=>b.bucket+Number(frames.find(f=>f[0]===b.interval)?.[1]??0)>Date.now()).length,closedPendingCandles:[...pending.values()].filter(b=>b.bucket+Number(frames.find(f=>f[0]===b.interval)?.[1]??0)<=Date.now()).length},btcFeed:{lastPriceArrivalAt:lastBtcPriceArrivalAt,silenceMs:lastBtcPriceArrivalAt===null?null:Date.now()-lastBtcPriceArrivalAt,reconnectEnabled:BTC_SILENCE_RECONNECT,reconnectThresholdMs:BTC_SILENCE_RECONNECT_MS,reconnectCount:btcSilenceReconnects,lastReconnectAt:lastBtcSilenceReconnectAt,gapEvents:btcGapEvents,missingM1Slots:btcMissingM1Slots,missingM5Slots:btcMissingM5Slots,lastGap:lastBtcGap,backfillStatus:"requires real historical provider data"},feedSilence:{thresholdMs:FEED_SILENCE_ALERT_MS,alertCount:feedSilenceAlerts,lastAlertAt:lastFeedSilenceAlertAt,silenceMs:lastProviderPriceArrivalAt===null?null:Date.now()-lastProviderPriceArrivalAt,reconnectEnabled:FEED_SILENCE_RECONNECT,reconnectCount:feedSilenceReconnects,lastReconnectAt:lastFeedSilenceReconnectAt},providerInfo:providerInfo||null,providerError:providerError||null,failedDbWrites,receivedCount:Object.fromEntries(receivedCount),unrecognizedSymbols:Object.fromEntries(unrecognizedSymbols),missingConfiguredSymbols:PROVIDER_INSTRUMENTS.filter(s=>!latestTicks[s])}));return;}
+  if(url.pathname==="/health"){res.writeHead(200,{"Content-Type":"application/json","Cache-Control":"no-store"});res.end(JSON.stringify({ok:true,mode:"MASTER_150",...v582HealthDiagnostics(true),v582SqlVerification:v582Audit.snapshot(),freshStart:FRESH_START,freshStartAt:FRESH_START?FRESH_START_AT:null,connected:liveRatesConnected,historyPaused:HISTORY_PAUSED,configured:PROVIDER_INSTRUMENTS.length,providerSubscriptions:providerSubscriptions(),forexSlashSubscriptions,diagnostics:{rawEventCounts:Object.fromEntries(rawEventCounts),rawSymbolCounts:Object.fromEntries(rawSymbolCounts),rawMessageShapes:Object.fromEntries(rawMessageShapes),lastRateAt,lastConnectAt,lastDisconnectAt},clients:totalClients(),receivedSymbols:Object.keys(latestTicks).length,latestTicks,dbWriting,dbPending:[...new Set([...pending.values()].map(b=>b.symbol))],dbPendingRows:pending.size,dbRetryRows:retryChunks.reduce((n,c)=>n+c.length,0),durableQueue:{directory:QUEUE_DIR,checkpointAt:queueCheckpointAt,checkpointBytes:queueCheckpointBytes,lastCheckpointMs:lastQueueCheckpointMs,maxCheckpointMs:maxQueueCheckpointMs,slowCheckpoints:slowQueueCheckpoints,recoveredRows:queueRecoveredRows,walBytes,walSequence,walRecoveredTicks,lastWalSyncMs,fatalError:queueFatalError},dbMetrics:{version:"5.6-async-wal",v5BacklogFreezeCap:V5_BACKLOG_FREEZE_CAP,v5FreezeShare:V5_FREEZE_SHARE,v5PreviousCommittedRows,v5LastFrozenRows,v5LastCommittedRows,v5TotalFrozenRows,v5TotalCommittedRows,v5BacklogLimitedFlushes,v4HistoryPriority:V4_HISTORY_PRIORITY,v4DualWriter:V4_DUAL_WRITER,historyPaused:HISTORY_PAUSED,dbProbeOnce:DB_PROBE_ONCE,dbProbeAttempted,dbProbeSucceeded,v4LiveInFlight,v4HistoryInFlight,v4LiveCommitted,v4HistoryCommitted,v4ConflictDeferrals,v4WriterErrors,dbDrainMs:DB_DRAIN_MS,dbDrainBacklogRows:DB_DRAIN_BACKLOG_ROWS,drainSchedules,acceleratedDrainSchedules,lastBacklogDrainAt,flushDueAt,recoveryCheckpointGroups,recoveryCheckpointSaved,v4RecentWindowMs:V4_RECENT_WINDOW_MS,v4HistoryQuota:V4_HISTORY_QUOTA,priorityLiveWrites,historyWrites,dbSqlStartedAt,dbSqlAgeMs:dbSqlStartedAt===null?null:Date.now()-dbSqlStartedAt,dbSqlRowsInFlight,dbFlushStartedAt,dbFlushAgeMs:dbFlushStartedAt===null?null:Date.now()-dbFlushStartedAt,flushMs:DB_FLUSH_MS,chunkRows:DB_CHUNK_ROWS,adaptiveChunkRows,slowDbBatches,adaptiveReductions,adaptiveIncreases,successfulDbWrites,failedDbWrites,consecutiveDbFailures,lastDbWriteMs,lastDbSqlMs,lastDbCheckpointMs,maxDbSqlMs,lastDbBatchRows,lastDbBatchAt,lastDbSuccessAt,lastDbFailureAt,sqlLatency:dbSqlLatencyDiagnostics(),v53Latency:v53LatencyDiagnostics(),v54Diagnostics:v54Diagnostics(),v55Diagnostics:v55Diagnostics(),v56Diagnostics:v56Diagnostics(),dbPoolConfig,prismaErrorCounts,lastPrismaError,shutdownFlushFailed},ingestionDiagnostics:ingestionDiagnostics(),ohlcMetrics:{staleTicksRejected,staleTicksBySymbol:Object.fromEntries(staleTicksBySymbol),acceptedTicksBySymbol:Object.fromEntries(acceptedTicksBySymbol),invalidTimestampsRejected,futureTimestampsRejected,invalidPricesRejected,activeCandles:[...pending.values()].filter(b=>b.bucket+Number(frames.find(f=>f[0]===b.interval)?.[1]??0)>Date.now()).length,closedPendingCandles:[...pending.values()].filter(b=>b.bucket+Number(frames.find(f=>f[0]===b.interval)?.[1]??0)<=Date.now()).length},btcFeed:{lastPriceArrivalAt:lastBtcPriceArrivalAt,silenceMs:lastBtcPriceArrivalAt===null?null:Date.now()-lastBtcPriceArrivalAt,reconnectEnabled:BTC_SILENCE_RECONNECT,reconnectThresholdMs:BTC_SILENCE_RECONNECT_MS,reconnectCount:btcSilenceReconnects,lastReconnectAt:lastBtcSilenceReconnectAt,gapEvents:btcGapEvents,missingM1Slots:btcMissingM1Slots,missingM5Slots:btcMissingM5Slots,lastGap:lastBtcGap,backfillStatus:"requires real historical provider data"},feedSilence:{thresholdMs:FEED_SILENCE_ALERT_MS,alertCount:feedSilenceAlerts,lastAlertAt:lastFeedSilenceAlertAt,silenceMs:lastProviderPriceArrivalAt===null?null:Date.now()-lastProviderPriceArrivalAt,reconnectEnabled:FEED_SILENCE_RECONNECT,reconnectCount:feedSilenceReconnects,lastReconnectAt:lastFeedSilenceReconnectAt},providerInfo:providerInfo||null,providerError:providerError||null,failedDbWrites,receivedCount:Object.fromEntries(receivedCount),unrecognizedSymbols:Object.fromEntries(unrecognizedSymbols),missingConfiguredSymbols:PROVIDER_INSTRUMENTS.filter(s=>!latestTicks[s])}));return;}
   const m=url.pathname.match(/^\/api\/(?:market\/)?([a-z0-9]+)\/stream$/i);
   if(m){ const symbol=normalizeMarketSymbol(m[1]); if(!PROVIDER_SET.has(symbol)){res.writeHead(404,{"Content-Type":"application/json"});res.end(JSON.stringify({ok:false,error:"Unknown symbol"}));return;} res.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-cache, no-transform",Connection:"keep-alive","X-Accel-Buffering":"no","Access-Control-Allow-Origin":origin,Vary:"Origin"});res.write("retry: 3000\n\n");res.write(`event: status\ndata: ${JSON.stringify({provider:"live-rates",connected:liveRatesConnected,symbol,mode:"MASTER_150"})}\n\n`);if(latestTicks[symbol])res.write(`event: tick\ndata: ${JSON.stringify(latestTicks[symbol])}\n\n`);const set=clientSet(symbol);set.add(res);const keep=setInterval(()=>{try{res.write(`: keepalive ${Date.now()}\n\n`);}catch{}},15000);req.on("close",()=>{clearInterval(keep);set.delete(res);});return; }
   res.writeHead(200,{"Content-Type":"application/json"});res.end(JSON.stringify({ok:true,service:"FX Trade Master Market Collector",mode:"MASTER_150",configured:PROVIDER_INSTRUMENTS.length,health:"/health",streamPattern:"/api/market/{symbol}/stream"}));
@@ -1468,7 +1483,7 @@ const server=http.createServer((req,res)=>{
 try { recoverQueue(); } catch (e) { fatalQueueError(e); }
 server.listen(PORT,"0.0.0.0",()=>{
   v582Audit.start();
-  console.log(`[MASTER] build=fx-v5.8.2-sql-health-integration-20261201; HTTP/SSE :${PORT}; OHLC flush=${DB_FLUSH_MS}ms; chunk max=${DB_CHUNK_ROWS}`);
+  console.log(`[MASTER] build=fx-v5.8.2.2-health-performance-20261202; HTTP/SSE :${PORT}; OHLC flush=${DB_FLUSH_MS}ms; chunk max=${DB_CHUNK_ROWS}`);
   if (HISTORY_PAUSED) console.warn("[MASTER] HISTORY_PAUSED=true: SQL writes disabled; WAL and LIVE remain active");
   else if (DB_PROBE_ONCE) console.warn("[MASTER PROBE] one durable chunk (max 64 rows) then SQL stops until restart");
   if (!HISTORY_PAUSED && !DB_PROBE_ONCE) console.warn(`[MASTER RECOVERY] bounded SQL drain enabled; maxBatches=${RECOVERY_MAX_BATCHES}; newRows=${RECOVERY_NEW_ROWS}; dualWriter=${V4_DUAL_WRITER}`);
