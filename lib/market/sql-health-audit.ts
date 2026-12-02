@@ -1,4 +1,5 @@
 import pg from 'pg';
+import { summarizeRecovery } from './recovery-health-summary';
 import { SYMBOLS, FRAMES, verify } from './sql-gap-verifier';
 import { createAuditCache } from './sql-audit-cache';
 export function createSqlHealthAudit(){
@@ -15,8 +16,9 @@ export function createSqlHealthAudit(){
    await client.query('ROLLBACK');
   }finally{await client.end();}
   const by=new Map<string,Set<number>>();for(const row of rows){const key=row.symbol+':'+row.interval;let set=by.get(key);if(!set){set=new Set();by.set(key,set);}set.add(new Date(row.bucket).getTime());}
-  const totals:Record<string,number>={};const symbols=[];
-  for(const symbol of SYMBOLS){const frames=[];for(const [interval,duration] of FRAMES){const {counts}=verify(symbol,duration,from,now,now,by.get(symbol+':'+interval)??new Set());for(const [key,n] of Object.entries(counts))totals[key]=(totals[key]??0)+n;frames.push({interval,counts});}symbols.push({symbol,frames});await new Promise<void>(resolve=>setImmediate(resolve));}
-  return {from:new Date(from).toISOString(),to:new Date(now).toISOString(),graceMs:600000,combinations:SYMBOLS.length*FRAMES.length,totals,symbols,providerCalendarVerified:false,note:'Presence only; unknown sessions are not confirmed gaps. No automatic repair.'};
+  const totals:Record<string,number>={};const symbols=[]; const results=[];
+  for(const symbol of SYMBOLS){const frames=[];for(const [interval,duration] of FRAMES){const {counts,gaps}=verify(symbol,duration,from,now,now,by.get(symbol+':'+interval)??new Set());for(const [key,n] of Object.entries(counts))totals[key]=(totals[key]??0)+n;frames.push({interval,counts});results.push({symbol,interval,counts,gaps});}symbols.push({symbol,frames});await new Promise<void>(resolve=>setImmediate(resolve));}
+  const recovery=summarizeRecovery({version:'5.8.1',status:'SQL_READ_OK',from:new Date(from).toISOString(),to:new Date(now).toISOString(),providerCalendarVerified:false,results});
+  return {recovery,from:new Date(from).toISOString(),to:new Date(now).toISOString(),graceMs:600000,combinations:SYMBOLS.length*FRAMES.length,totals,symbols,providerCalendarVerified:false,note:'Presence only; unknown sessions are not confirmed gaps. No automatic repair.'};
  });
 }
