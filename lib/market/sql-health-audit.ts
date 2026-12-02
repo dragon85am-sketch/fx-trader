@@ -1,0 +1,22 @@
+import pg from 'pg';
+import { SYMBOLS, FRAMES, verify } from './sql-gap-verifier';
+import { createAuditCache } from './sql-audit-cache';
+export function createSqlHealthAudit(){
+ const enabled=process.env.SQL_GAP_HEALTH_ENABLED==='true';
+ return createAuditCache(enabled,async()=>{
+  const url=process.env.SQL_GAP_DATABASE_URL;if(!url)throw Object.assign(new Error('Missing audit connection'),{code:'MISSING_AUDIT_URL'});
+  const now=Date.now(),from=now-48*3600000;
+  const client=new pg.Client({connectionString:url,connectionTimeoutMillis:5000,query_timeout:12000});
+  const rows:{symbol:string;interval:string;bucket:Date}[]=[];
+  try{
+   await client.connect();await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+   await client.query("SET LOCAL statement_timeout = '8s'");await client.query("SET LOCAL lock_timeout = '1s'");
+   const r=await client.query('SELECT symbol, interval, bucket FROM public."MarketCandle" WHERE symbol = ANY($1::text[]) AND interval = ANY($2::text[]) AND bucket >= $3 AND bucket < $4',[SYMBOLS,FRAMES.map(f=>f[0]),new Date(from),new Date(now)]);for(const row of r.rows)rows.push(row);
+   await client.query('ROLLBACK');
+  }finally{await client.end();}
+  const by=new Map<string,Set<number>>();for(const row of rows){const key=row.symbol+':'+row.interval;let set=by.get(key);if(!set){set=new Set();by.set(key,set);}set.add(new Date(row.bucket).getTime());}
+  const totals:Record<string,number>={};const symbols=[];
+  for(const symbol of SYMBOLS){const frames=[];for(const [interval,duration] of FRAMES){const {counts}=verify(symbol,duration,from,now,now,by.get(symbol+':'+interval)??new Set());for(const [key,n] of Object.entries(counts))totals[key]=(totals[key]??0)+n;frames.push({interval,counts});}symbols.push({symbol,frames});await new Promise<void>(resolve=>setImmediate(resolve));}
+  return {from:new Date(from).toISOString(),to:new Date(now).toISOString(),graceMs:600000,combinations:SYMBOLS.length*FRAMES.length,totals,symbols,providerCalendarVerified:false,note:'Presence only; unknown sessions are not confirmed gaps. No automatic repair.'};
+ });
+}
