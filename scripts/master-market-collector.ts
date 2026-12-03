@@ -1,3 +1,4 @@
+import { databasePresenceHealth } from "../lib/market/database-presence-health";
 import { createSqlHealthAudit } from "../lib/market/sql-health-audit";
 import { PrismaClient } from "@prisma/client";
 import { io } from "socket.io-client";
@@ -621,8 +622,17 @@ function v575Integrity(full = false, now = Date.now(), feed = v571Diagnostics(no
   const sqlStatus: Status = HISTORY_PAUSED || DB_PROBE_ONCE ? "UNKNOWN" : consecutiveDbFailures > 0 || (sql.inFlightAgeMs ?? 0) > 30000 || (backlog > 0 && sqlAge !== null && sqlAge > Math.max(120000,3*DB_FLUSH_MS)) ? "WARNING" : lastDbSuccessAt === null ? "UNKNOWN" : "OK";
   const counts = { OK:0, WARNING:0, CRITICAL:0, UNKNOWN:0 };
   for (const s of symbols) counts[s.status]++;
-  const status: Status = walStatus === "CRITICAL" ? "CRITICAL" : !liveRatesConnected || walStatus === "WARNING" || sqlStatus === "WARNING" || counts.WARNING > 0 ? "WARNING" : "UNKNOWN";
-  return { version:"5.7.5-passive-health-integrity", generatedAt:now, status, scope:feed.scope, combinations:gaps.combinations, observedCombinations:gaps.observedCombinations, counts, connected:liveRatesConnected, sessionCounts:sessions.counts, providerCalendarVerified:false, wal:{status:walStatus,...wal}, sql:{status:sqlStatus,backlog,lastDbSuccessAt,successAgeMs:sqlAge,failedDbWrites,consecutiveDbFailures,historyPaused:HISTORY_PAUSED,probeOnce:DB_PROBE_ONCE,...sql}, databaseIntegrity:"UNKNOWN", ...(full ? {symbols} : {}), note:"Process-local evidence only. Historical and ongoing gaps include unverified session closures; OK per symbol is not SQL completeness. Global status cannot be OK before database verification. Thresholds are provisional; no trading gate or extra I/O." };
+  const databasePresence = databasePresenceHealth(v582Audit.snapshot(), now);
+  const warningReasons: string[] = [];
+  if (!liveRatesConnected) warningReasons.push("FEED_DISCONNECTED");
+  if (walStatus === "WARNING") warningReasons.push("WAL_QUEUE_HIGH");
+  if (sqlStatus === "WARNING") warningReasons.push("SQL_WRITE_WARNING");
+  if (counts.WARNING > 0) warningReasons.push("LOCAL_SYMBOL_WARNINGS");
+  if (databasePresence.status === "SQL_MISSING") warningReasons.push("SQL_MISSING_SLOTS");
+  if (databasePresence.status === "UNVERIFIED_SESSIONS") warningReasons.push("SQL_SESSION_REVIEW");
+  // Presence is not proof of correct OHLC or complete provider tick history.
+  const status: Status = walStatus === "CRITICAL" ? "CRITICAL" : warningReasons.length > 0 ? "WARNING" : "UNKNOWN";
+  return { version:"5.7.5-passive-health-integrity", generatedAt:now, status, scope:feed.scope, combinations:gaps.combinations, observedCombinations:gaps.observedCombinations, counts, connected:liveRatesConnected, sessionCounts:sessions.counts, providerCalendarVerified:false, wal:{status:walStatus,...wal}, sql:{status:sqlStatus,backlog,lastDbSuccessAt,successAgeMs:sqlAge,failedDbWrites,consecutiveDbFailures,historyPaused:HISTORY_PAUSED,probeOnce:DB_PROBE_ONCE,...sql}, databaseIntegrity:"UNKNOWN", databasePresence, warningReasons, ...(full ? {symbols} : {}), note:"Process-local evidence only. Historical and ongoing gaps include unverified session closures; OK per symbol is not SQL completeness. SQL presence is reported separately from full integrity; no automatic recovery or trading gate. Thresholds are provisional; no trading gate or extra I/O." };
 }
 
 // V5.8.2.2: one synchronous, request-local diagnostic snapshot; no extra I/O.
@@ -1473,7 +1483,7 @@ const server=http.createServer((req,res)=>{
   }
   if(url.pathname==="/health/quick") {
     res.writeHead(200,{"Content-Type":"application/json","Cache-Control":"no-store"});
-    res.end(JSON.stringify({ok:true,buildTag:"fx-v5.8.4-recovery-health-20261202",...v582HealthDiagnostics(false),v582SqlVerification:v582Audit.snapshot(),v584Recovery:v584RecoveryHealth(),freshStart:FRESH_START,freshStartAt:FRESH_START?FRESH_START_AT:null,connected:liveRatesConnected,historyPaused:HISTORY_PAUSED,dbProbeOnce:DB_PROBE_ONCE,dbProbeAttempted,dbProbeSucceeded,dbWriting,
+    res.end(JSON.stringify({ok:true,buildTag:"fx-v5.8.5-integrity-presence-candidate-20261203",...v582HealthDiagnostics(false),v582SqlVerification:v582Audit.snapshot(),v584Recovery:v584RecoveryHealth(),freshStart:FRESH_START,freshStartAt:FRESH_START?FRESH_START_AT:null,connected:liveRatesConnected,historyPaused:HISTORY_PAUSED,dbProbeOnce:DB_PROBE_ONCE,dbProbeAttempted,dbProbeSucceeded,dbWriting,
       pendingRows:pending.size,retryChunks:retryChunks.length,recoveryMaxBatches:RECOVERY_MAX_BATCHES,recoveryNewRows:RECOVERY_NEW_ROWS,recoveryCheckpointGroups,recoveryCheckpointSaved,acceleratedDrainSchedules,lastBacklogDrainAt,flushDueAt,dbDrainMs:DB_DRAIN_MS,
       v5LastFrozenRows,v5LastCommittedRows,v5TotalFrozenRows,v5TotalCommittedRows,v5BacklogLimitedFlushes,adaptiveChunkRows,lastDbBatchRows,lastDbCheckpointMs,dbRetryRows:retryChunks.reduce((n,c)=>n+c.length,0),dbBacklogRows:pending.size+retryChunks.reduce((n,c)=>n+c.length,0),liveCandles:liveCandleEngine.size,
       successfulDbWrites,failedDbWrites,lastDbSqlMs,lastDbSuccessAt,sqlLatency:dbSqlLatencyDiagnostics(),v53Latency:v53LatencyDiagnostics(),v54Diagnostics:v54Diagnostics(),v55Diagnostics:v55Diagnostics(),v56Diagnostics:v56Diagnostics(),dbPoolConfig,prismaErrorCounts,lastPrismaError,btcFeed:{lastPriceArrivalAt:lastBtcPriceArrivalAt,silenceMs:lastBtcPriceArrivalAt===null?null:Date.now()-lastBtcPriceArrivalAt,reconnectCount:btcSilenceReconnects,gapEvents:btcGapEvents,missingM1Slots:btcMissingM1Slots,missingM5Slots:btcMissingM5Slots},
@@ -1489,7 +1499,7 @@ const server=http.createServer((req,res)=>{
 try { recoverQueue(); } catch (e) { fatalQueueError(e); }
 server.listen(PORT,"0.0.0.0",()=>{
   v582Audit.start();
-  console.log(`[MASTER] build=fx-v5.8.4-recovery-health-20261202; HTTP/SSE :${PORT}; OHLC flush=${DB_FLUSH_MS}ms; chunk max=${DB_CHUNK_ROWS}`);
+  console.log(`[MASTER] build=fx-v5.8.5-integrity-presence-candidate-20261203; HTTP/SSE :${PORT}; OHLC flush=${DB_FLUSH_MS}ms; chunk max=${DB_CHUNK_ROWS}`);
   if (HISTORY_PAUSED) console.warn("[MASTER] HISTORY_PAUSED=true: SQL writes disabled; WAL and LIVE remain active");
   else if (DB_PROBE_ONCE) console.warn("[MASTER PROBE] one durable chunk (max 64 rows) then SQL stops until restart");
   if (!HISTORY_PAUSED && !DB_PROBE_ONCE) console.warn(`[MASTER RECOVERY] bounded SQL drain enabled; maxBatches=${RECOVERY_MAX_BATCHES}; newRows=${RECOVERY_NEW_ROWS}; dualWriter=${V4_DUAL_WRITER}`);

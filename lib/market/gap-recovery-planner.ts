@@ -10,7 +10,14 @@ export function planRecovery(input: any) {
  for(const r of input.results){
   const frame=FRAMES.find(f=>f[0]===r.interval), key=`${r.symbol}:${r.interval}`;
   if(!SYMBOLS.includes(r.symbol)||!frame||seen.has(key)||!Array.isArray(r.gaps)) throw new Error('Invalid scope');
-  seen.add(key); const duration=frame[1]; const counts:Record<string,number>={}; const times=new Set<number>();
+  seen.add(key); const duration=frame[1];
+  const expected=Math.ceil(to/duration)-Math.ceil(from/duration);
+  const keys=['SQL_PRESENT','SQL_MISSING','SESSION_UNKNOWN','POTENTIAL_SESSION_CLOSED','PENDING_GRACE'];
+  if(!r.counts || keys.some(k=>!Number.isSafeInteger(r.counts[k])||r.counts[k]<0)||keys.reduce((n,k)=>n+r.counts[k],0)!==expected) throw new Error('Invalid slot totals');
+  // The verifier applies the grace period before checking presence.
+  const settled=Math.max(0,Math.floor((to-duration-600000)/duration)-Math.ceil(from/duration)+1);
+  if(r.counts.PENDING_GRACE!==expected-Math.min(expected,settled)) throw new Error('Invalid grace totals');
+  const counts:Record<string,number>={}; const times=new Set<number>();
   const gaps=r.gaps.map((g:any)=>{const t=Date.parse(g.bucket); if(!statuses.includes(g.status)||!Number.isFinite(t)||t<from||t+duration+600000>to||t%duration!==0||times.has(t)) throw new Error('Invalid gap'); times.add(t); counts[g.status]=(counts[g.status]??0)+1; return {t,status:g.status as Status};}).sort((a:any,b:any)=>a.t-b.t);
   for(const s of statuses) if((counts[s]??0)!==r.counts?.[s]) throw new Error('Gap count mismatch');
   let last:typeof groups[number]|undefined;

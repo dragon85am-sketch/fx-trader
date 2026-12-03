@@ -1,0 +1,24 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {databasePresenceHealth} from '../lib/market/database-presence-health';
+import {planRecovery} from '../lib/market/gap-recovery-planner';
+const input=JSON.parse(readFileSync(process.argv[2]??'SQL-AUDIT-48H.json','utf8').replace(/^\uFEFF/,''));
+const now=Date.parse(input.to)+1000;
+const totals:Record<string,number>={};
+for(const r of input.results)for(const [k,v] of Object.entries(r.counts)) totals[k]=(totals[k]??0)+Number(v);
+const result={from:input.from,to:input.to,combinations:203,totals,providerCalendarVerified:false};
+const audit={status:'SQL_READ_OK',lastSuccessAt:now,ageMs:0,result};
+let count=0;
+function test(name:string,fn:()=>void){fn();count++;console.log('PASS '+name);}
+test('current real audit remains unverified',()=>{const r=databasePresenceHealth(audit,now);assert.equal(r.status,'UNVERIFIED_SESSIONS');assert.equal(r.executionAllowed,false);assert.equal(r.scope,203);});
+for(const status of ['DISABLED','WAITING','RUNNING','STALE','SQL_UNAVAILABLE'])test(status+' ignores retained results',()=>assert.equal(databasePresenceHealth({...audit,status},now).status,'UNKNOWN'));
+test('stale age',()=>assert.equal(databasePresenceHealth({...audit,ageMs:1800001},now).status,'UNKNOWN'));
+test('old source window',()=>assert.equal(databasePresenceHealth({...audit,lastSuccessAt:now+3600000},now+3600000).status,'UNKNOWN'));
+test('incomplete scope',()=>assert.equal(databasePresenceHealth({...audit,result:{...result,combinations:202}},now).status,'UNKNOWN'));
+test('invalid totals',()=>assert.equal(databasePresenceHealth({...audit,result:{...result,totals:{...totals,SQL_PRESENT:-1}}},now).status,'UNKNOWN'));
+test('inconsistent totals',()=>assert.equal(databasePresenceHealth({...audit,result:{...result,totals:{...totals,SQL_PRESENT:totals.SQL_PRESENT+1}}},now).status,'UNKNOWN'));
+test('known missing slot',()=>assert.equal(databasePresenceHealth({...audit,result:{...result,totals:{...totals,SQL_MISSING:1,SQL_PRESENT:totals.SQL_PRESENT-1}}},now).status,'SQL_MISSING'));
+test('complete presence is not execution permission',()=>{const r=databasePresenceHealth({...audit,result:{...result,totals:{...totals,SQL_PRESENT:totals.SQL_PRESENT+totals.SESSION_UNKNOWN+totals.POTENTIAL_SESSION_CLOSED,SESSION_UNKNOWN:0,POTENTIAL_SESSION_CLOSED:0}}},now);assert.equal(r.status,'PRESENCE_COMPLETE');assert.equal(r.executionAllowed,false);assert.equal(r.providerEvidenceVerified,false);});
+test('planner rejects missing slots in totals',()=>{const bad=structuredClone(input);bad.results[0].counts.SQL_PRESENT--;assert.throws(()=>planRecovery(bad),/Invalid slot totals/);});
+test('planner rejects fabricated grace',()=>{const bad=structuredClone(input);bad.results[0].counts.SQL_PRESENT--;bad.results[0].counts.PENDING_GRACE++;assert.throws(()=>planRecovery(bad),/Invalid grace totals/);});
+console.log(`${count}/${count} PASS`);

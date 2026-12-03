@@ -1,0 +1,40 @@
+// Exercise the exact function from the collector without starting its server or database.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const ts = require('typescript');
+const path = require('node:path');
+const source = fs.readFileSync(path.join(__dirname,'master-market-collector.ts'),'utf8');
+const ast = ts.createSourceFile('collector.ts', source, ts.ScriptTarget.Latest, true);
+const fn = ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='v575Integrity');
+assert.ok(fn);
+const moduleSource=fs.readFileSync(path.join(__dirname,'../lib/market/database-presence-health.ts'),'utf8');
+// Load the pure helper via a tiny local transpilation, avoiding imports of the live collector.
+const opts={compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}};
+const verifier={exports:{}};
+vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname,'../lib/market/sql-gap-verifier.ts'),'utf8'),opts).outputText,{exports:verifier.exports,Intl,Date});
+const helper={exports:{}};
+vm.runInNewContext(ts.transpileModule(moduleSource,opts).outputText,{exports:helper.exports,require:n=>{assert.equal(n,'./sql-gap-verifier');return verifier.exports;},Date});
+const code=ts.transpileModule(fn.getText(ast),opts).outputText;
+const now=Date.parse('2026-12-03T20:00:00Z');
+let audit={status:'DISABLED',lastSuccessAt:null,ageMs:null,result:null};
+let wal={queued:0,maxQueued:10000};
+const ctx={databasePresenceHealth:helper.exports.databasePresenceHealth,v582Audit:{snapshot:()=>audit},v56Diagnostics:()=>wal,dbSqlLatencyDiagnostics:()=>({inFlightAgeMs:0}),liveRatesConnected:true,pending:new Map(),retryChunks:[],queueFatalError:null,lastDbSuccessAt:now,DB_FLUSH_MS:15000,HISTORY_PAUSED:false,DB_PROBE_ONCE:false,consecutiveDbFailures:0,failedDbWrites:0};
+vm.createContext(ctx);vm.runInContext(code,ctx);
+const feed={scope:29,symbols:[{symbol:'BTCUSD',subscribed:true,accepted:5,rejected:0,awaitingDisposition:0}]};
+const gaps={combinations:203,observedCombinations:203,symbols:[{symbol:'BTCUSD',frames:[{lastBucket:now,missingSlots:0,ongoingMissingSlots:0}]}]};
+const sessions={counts:{},symbols:[{current:null,gaps:[]}]};
+const run=()=>ctx.v575Integrity(true,now,feed,gaps,sessions);
+let n=0;function test(name,fn){fn();n++;console.log('PASS '+name);}
+test('disabled SQL audit stays unknown',()=>{assert.equal(run().status,'UNKNOWN');assert.equal(run().databasePresence.reason,'DISABLED');});
+test('local historical gaps keep warning',()=>{gaps.symbols[0].frames[0].missingSlots=1;assert.equal(run().status,'WARNING');assert.ok(run().warningReasons.includes('LOCAL_SYMBOL_WARNINGS'));gaps.symbols[0].frames[0].missingSlots=0;});
+test('fatal WAL remains critical',()=>{ctx.queueFatalError='test';assert.equal(run().status,'CRITICAL');ctx.queueFatalError=null;});
+test('disconnected feed remains warning',()=>{ctx.liveRatesConnected=false;assert.ok(run().warningReasons.includes('FEED_DISCONNECTED'));ctx.liveRatesConnected=true;});
+test('SQL write error remains warning',()=>{ctx.consecutiveDbFailures=1;assert.ok(run().warningReasons.includes('SQL_WRITE_WARNING'));ctx.consecutiveDbFailures=0;});
+test('high WAL queue remains warning',()=>{wal.queued=8000;assert.ok(run().warningReasons.includes('WAL_QUEUE_HIGH'));wal.queued=0;});
+const from=now-48*3600000, to=now;const expected=29*verifier.exports.FRAMES.reduce((sum,[,d])=>sum+Math.ceil(to/d)-Math.ceil(from/d),0);
+const grace=29*verifier.exports.FRAMES.reduce((sum,[,d])=>sum+Math.ceil(to/d)-Math.ceil(from/d)-Math.max(0,Math.floor((to-d-600000)/d)-Math.ceil(from/d)+1),0);
+audit={status:'SQL_READ_OK',lastSuccessAt:now,ageMs:0,result:{from:new Date(from).toISOString(),to:new Date(to).toISOString(),combinations:203,providerCalendarVerified:false,totals:{SQL_PRESENT:expected-grace-1,SQL_MISSING:1,SESSION_UNKNOWN:0,POTENTIAL_SESSION_CLOSED:0,PENDING_GRACE:grace}}};
+test('missing SQL slots exposed without enabling execution',()=>{assert.equal(run().status,'WARNING');assert.ok(run().warningReasons.includes('SQL_MISSING_SLOTS'));assert.equal(run().databasePresence.executionAllowed,false);});
+test('stale result no longer raises current SQL warning',()=>{audit.status='STALE';assert.equal(run().status,'UNKNOWN');assert.equal(run().databasePresence.status,'UNKNOWN');});
+console.log(`${n}/${n} PASS isolated collector integration`);
