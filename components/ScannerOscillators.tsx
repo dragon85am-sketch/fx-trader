@@ -2,15 +2,16 @@
 import React from "react";
 import type { CandlestickData } from "lightweight-charts";
 
-export const OSCILLATORS = ["RSI", "MACD", "Stochastic", "ADX", "ATR", "CCI", "Williams %R", "Momentum", "ROC", "Rate of Change", "Awesome Oscillator", "Accelerator Oscillator", "Bulls Power", "Bears Power", "OsMA", "Bollinger Bands Width", "Vortex", "DeMarker", "Aroon"] as const;
+export const OSCILLATORS = ["RSI", "MACD", "Stochastic", "ADX", "ATR", "CCI", "Williams %R", "Momentum", "ROC", "Rate of Change", "Awesome Oscillator", "Accelerator Oscillator", "Bulls Power", "Bears Power", "OsMA", "Bollinger Bands Width", "Vortex", "DeMarker", "Aroon", "Price Momentum Oscillator"] as const;
 export type OscillatorName = (typeof OSCILLATORS)[number];
 type Candle = Pick<CandlestickData, "open" | "high" | "low" | "close">;
 const avg = (a:number[]) => a.reduce((s,v)=>s+v,0)/a.length;
 const ema = (a:number[],n:number) => {const out:number[]=[]; const k=2/(n+1); a.forEach((v,i)=>out.push(i?out[i-1]+k*(v-out[i-1]):v));return out;};
 const rolling=(a:number[],n:number,fn:(x:number[])=>number)=>a.map((_,i)=>i+1<n?NaN:fn(a.slice(i+1-n,i+1)));
 const divide=(a:number,b:number)=>b===0?0:a/b;
-export type OscillatorSettings = { period:number; fast:number; slow:number; signal:number; smooth:number; lower:number; upper:number; color:string; lineWidth:number; signalWidth:number; histogramWidth:number; signalColor:string; levelWidth:number; levelStyle:"solid"|"dashed"|"dotted"; levelColor:string; showLevels:boolean };
+export type OscillatorSettings = { fallingColor?:string; period:number; fast:number; slow:number; signal:number; smooth:number; lower:number; upper:number; color:string; lineWidth:number; signalWidth:number; histogramWidth:number; signalColor:string; levelWidth:number; levelStyle:"solid"|"dashed"|"dotted"; levelColor:string; showLevels:boolean };
 export const defaultOscillatorSettings: OscillatorSettings = {period:14,fast:12,slow:26,signal:9,smooth:3,lower:30,upper:70,color:"",lineWidth:2,signalWidth:2,histogramWidth:2,signalColor:"",levelWidth:1,levelStyle:"dashed",levelColor:"#64748b",showLevels:true};
+const defaultsFor = (name:OscillatorName):OscillatorSettings => ({...defaultOscillatorSettings,...(name==="Awesome Oscillator"?{fast:5,slow:34}:name==="Price Momentum Oscillator"?{fast:35,slow:20,signal:10,fallingColor:"#f97316"}:{})});
 const clampPeriod=(n:number)=>Math.max(1,Math.min(300,Math.round(Number(n)||14)));
 type OscillatorNumericSetting = "period" | "fast" | "slow" | "signal" | "smooth" | "lower" | "upper";
 type OscillatorResult = { lines:number[][]; colors:string[]; levels?:number[]; bounds?:number[]; histogram?:number };
@@ -20,6 +21,13 @@ function calculate(name:OscillatorName,c:Candle[],settings:OscillatorSettings):O
  const diff=close.map((x,i)=>i?x-close[i-1]:0);
  const tr=c.map((x,i)=>Math.max(x.high-x.low,Math.abs(x.high-(c[i-1]?.close??x.close)),Math.abs(x.low-(c[i-1]?.close??x.close))));
  const atr=rolling(tr,period,avg);
+ if(name==="Price Momentum Oscillator") {
+   const roc=close.map((v,i)=>i && close[i-1]!==0 ? 100*(v/close[i-1]-1):0);
+   const smoothPmo=(a:number[],n:number)=>{const out:number[]=[];const k=2/n; a.forEach((v,i)=>out.push(i?out[i-1]+k*(v-out[i-1]):v));return out;};
+   const first=smoothPmo(roc,Math.max(2,clampPeriod(settings.fast)));
+   const pmo=smoothPmo(first.map(v=>10*v),Math.max(2,clampPeriod(settings.slow)));
+   return {lines:[pmo,ema(pmo,clampPeriod(settings.signal))],colors:["#2196f3","#ef4444"],levels:[0]};
+ }
  if(name==="ATR")return {lines:[atr],colors:["#f59e0b"]};
  if(name==="RSI") {const gain=ema(diff.map(x=>Math.max(x,0)),period),loss=ema(diff.map(x=>Math.max(-x,0)),period);return {lines:[gain.map((v,i)=>loss[i]===0?100:100-100/(1+v/loss[i]))],colors:["#a78bfa"],levels:[settings.lower,settings.upper],bounds:[0,100]};}
  if(name==="MACD") {const f=ema(close,clampPeriod(settings.fast)),s=ema(close,clampPeriod(settings.slow)),m=f.map((v,i)=>v-s[i]),sig=ema(m,clampPeriod(settings.signal));return {lines:[m,sig,m.map((v,i)=>v-sig[i])],colors:["#38bdf8","#f59e0b","#34d399"],histogram:2};}
@@ -60,8 +68,8 @@ export function OscillatorPanels({candles,active,onRemove,visibleLogicalRange,ch
  const [settings,setSettings]=React.useState<Partial<Record<OscillatorName,OscillatorSettings>>>({});
  const [editing,setEditing]=React.useState<OscillatorName|null>(null);
  React.useEffect(()=>{try{const saved=localStorage.getItem("fx-scanner-oscillator-settings-v1");if(saved)setSettings(JSON.parse(saved));}catch{}},[]);
- const change=(name:OscillatorName,patch:Partial<OscillatorSettings>)=>setSettings(prev=>{const next={...prev,[name]:{...defaultOscillatorSettings,...prev[name],...patch}};try{localStorage.setItem("fx-scanner-oscillator-settings-v1",JSON.stringify(next));}catch{}return next;});
- const data=active.map(name=>({name,config:{...defaultOscillatorSettings,...(name==="Awesome Oscillator"?{fast:5,slow:34}:{}),...settings[name]},calc:calculate(name,candles,{...defaultOscillatorSettings,...(name==="Awesome Oscillator"?{fast:5,slow:34}:{}),...settings[name]})}));
+ const change=(name:OscillatorName,patch:Partial<OscillatorSettings>)=>setSettings(prev=>{const next={...prev,[name]:{...defaultsFor(name),...prev[name],...patch}};try{localStorage.setItem("fx-scanner-oscillator-settings-v1",JSON.stringify(next));}catch{}return next;});
+ const data=active.map(name=>({name,config:{...defaultsFor(name),...settings[name]},calc:calculate(name,candles,{...defaultsFor(name),...settings[name]})}));
  if(!active.length)return null;
  return <div ref={panelRef} className="mt-2 w-full min-w-0 space-y-2" aria-label="Panele oscylatorów">
  {data.map(({name,calc,config})=>{
@@ -100,13 +108,14 @@ export function OscillatorPanels({candles,active,onRemove,visibleLogicalRange,ch
   const x=(i:number)=>((i-range.from)/(range.to-range.from))*width*plotFraction;
   const line=(values:number[])=>values.map((v,i)=>Number.isFinite(v)?`${i===0||!Number.isFinite(values[i-1])?'M':'L'}${x(i).toFixed(2)},${y(v).toFixed(2)}`:'').join(' ');
   const valid=calc.lines[0].filter(Number.isFinite),last=valid[valid.length-1];
-  const hasSignal=["MACD","OsMA","Awesome Oscillator","Accelerator Oscillator"].includes(name);
+  const hasSignal=["Price Momentum Oscillator","MACD","OsMA","Awesome Oscillator","Accelerator Oscillator"].includes(name);
   const hasLevels=["RSI","Stochastic","CCI","Williams %R","DeMarker","ADX","Aroon"].includes(name);
   return <div key={name} className="overflow-hidden rounded-xl border border-sky-400/25 bg-[#081426]">
-    <div className="flex items-center justify-between border-b border-sky-400/10 px-3 py-1.5"><span className="text-xs font-bold text-slate-100">{name} <span className="ml-2 text-cyan-300">{Number.isFinite(last)?last.toFixed(2):'—'}</span></span><div className="flex items-center gap-2"><button type="button" onClick={()=>setEditing(v=>v===name?null:name)} title={`Ustawienia ${name}`} aria-label={`Ustawienia ${name}`} className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white">⚙</button><button type="button" onClick={()=>onRemove(name)} title={`Usuń ${name}`} className="rounded px-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label={`Usuń ${name}`}>×</button></div></div>
+    <div className="flex items-center justify-between border-b border-sky-400/10 px-3 py-1.5"><span className="text-xs font-bold text-slate-100">{name} <span className="ml-2 text-cyan-300">{Number.isFinite(last)?last.toFixed(name==="Price Momentum Oscillator"?4:2):'—'}</span></span><div className="flex items-center gap-2"><button type="button" onClick={()=>setEditing(v=>v===name?null:name)} title={`Ustawienia ${name}`} aria-label={`Ustawienia ${name}`} className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white">⚙</button><button type="button" onClick={()=>onRemove(name)} title={`Usuń ${name}`} className="rounded px-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label={`Usuń ${name}`}>×</button></div></div>
     {editing===name&&<div className="flex flex-wrap items-end gap-3 border-b border-sky-400/20 bg-[#10243e] p-3">
-      {(["period",...(hasSignal?["fast","slow"]:[]),...(["MACD","OsMA"].includes(name)?["signal"]:[]),...(name==="Stochastic"?["smooth"]:[]),...(hasLevels?["lower","upper"]:[])] as OscillatorNumericSetting[]).map(key=><label key={key} className="flex flex-col gap-1 text-[11px] text-slate-300"><span>{{period:"Okres",fast:"Fast",slow:"Slow",signal:"Signal",smooth:"Wygładzanie",lower:"Poziom dolny",upper:"Poziom górny"}[key]}</span><input type="number" min={key==="lower"||key==="upper"?-200:1} max={key==="lower"||key==="upper"?200:300} value={config[key]} onChange={e=>change(name,{[key]:Number(e.target.value)})} className="w-20 rounded border border-sky-400/30 bg-[#071426] px-2 py-1.5 text-white"/></label>)}
+      {([...(name==="Price Momentum Oscillator"?[]:["period"]),...(hasSignal?["fast","slow"]:[]),...(["MACD","OsMA","Price Momentum Oscillator"].includes(name)?["signal"]:[]),...(name==="Stochastic"?["smooth"]:[]),...(hasLevels?["lower","upper"]:[])] as OscillatorNumericSetting[]).map(key=><label key={key} className="flex flex-col gap-1 text-[11px] text-slate-300"><span>{{period:"Okres",fast:"Fast",slow:"Slow",signal:"Signal",smooth:"Wygładzanie",lower:"Poziom dolny",upper:"Poziom górny"}[key]}</span><input type="number" min={key==="lower"||key==="upper"?-200:1} max={key==="lower"||key==="upper"?200:300} value={config[key]} onChange={e=>change(name,{[key]:Number(e.target.value)})} className="w-20 rounded border border-sky-400/30 bg-[#071426] px-2 py-1.5 text-white"/></label>)}
       <label className="flex flex-col gap-1 text-[11px] text-slate-300">Kolor<input type="color" value={config.color||calc.colors[0]} onChange={e=>change(name,{color:e.target.value})} className="h-8 w-12 cursor-pointer rounded bg-transparent"/></label>
+      {name==="Price Momentum Oscillator"&&<label className="flex flex-col gap-1 text-[11px] text-slate-300">Kolor spadku<input type="color" value={config.fallingColor||"#f97316"} onChange={e=>change(name,{fallingColor:e.target.value})}/></label>}
       <label className="flex flex-col gap-1 text-[11px] text-slate-300">Grubość linii<input type="number" min="1" max="6" value={config.lineWidth} onChange={e=>change(name,{lineWidth:Math.max(1,Math.min(6,Number(e.target.value)||1))})} className="w-20 rounded border border-sky-400/30 bg-[#071426] px-2 py-1.5 text-white"/></label>
       {calc.lines.length>1&&calc.histogram!==1&&<><label className="flex flex-col gap-1 text-[11px] text-slate-300">Grubość Signal<input type="number" min="1" max="6" value={config.signalWidth} onChange={e=>change(name,{signalWidth:Math.max(1,Math.min(6,Number(e.target.value)||1))})} className="w-20 rounded border border-sky-400/30 bg-[#071426] px-2 py-1.5 text-white"/></label><label className="flex flex-col gap-1 text-[11px] text-slate-300">Kolor Signal<input type="color" value={config.signalColor||calc.colors[1]||"#f59e0b"} onChange={e=>change(name,{signalColor:e.target.value})} className="h-8 w-12 cursor-pointer rounded bg-transparent"/></label></>}
       {calc.histogram!==undefined&&<label className="flex flex-col gap-1 text-[11px] text-slate-300">Grubość histogramu<input type="number" min="1" max="6" value={config.histogramWidth} onChange={e=>change(name,{histogramWidth:Math.max(1,Math.min(6,Number(e.target.value)||1))})} className="w-20 rounded border border-sky-400/30 bg-[#071426] px-2 py-1.5 text-white"/></label>}
@@ -125,7 +134,7 @@ export function OscillatorPanels({candles,active,onRemove,visibleLogicalRange,ch
           <input type="color" value={config.levelColor||"#64748b"} onChange={e=>change(name,{levelColor:e.target.value})} className="h-8 w-12 cursor-pointer rounded bg-transparent" />
         </label>
       </div>
-      <button type="button" className="rounded border border-sky-400/30 px-3 py-1.5 text-xs text-slate-200" onClick={()=>change(name,defaultOscillatorSettings)}>Reset</button>
+      <button type="button" className="rounded border border-sky-400/30 px-3 py-1.5 text-xs text-slate-200" onClick={()=>change(name,defaultsFor(name))}>Reset</button>
       <button type="button" className="rounded bg-sky-600 px-3 py-1.5 text-xs text-white" onClick={()=>setEditing(null)}>Gotowe</button>
     </div>}
     {candles.length<35?<p className="p-4 text-xs text-slate-400">Oczekiwanie na historię świec (minimum 35)...</p>:<svg onMouseMove={e=>{const rect=e.currentTarget.getBoundingClientRect();const ratio=(e.clientX-rect.left)/(rect.width*plotFraction);const idx=Math.round(range.from+ratio*(range.to-range.from));const t=(candles[idx] as any)?.time;if(t!=null)onCrosshairTimeChange?.(Number(t));}} onMouseLeave={()=>onCrosshairTimeChange?.(null)} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block h-[148px] w-full" role="img" aria-label={`Wykres ${name}`}>
@@ -142,7 +151,7 @@ export function OscillatorPanels({candles,active,onRemove,visibleLogicalRange,ch
         </g>;
       })}
       <g clipPath={`url(#fx-osc-clip-${OSCILLATORS.indexOf(name)})`}>
-      {calc.lines.map((series,i)=>i===calc.histogram?series.map((v,j)=>Number.isFinite(v)?<line key={j} x1={x(j)} x2={x(j)} y1={y(0)} y2={y(v)} stroke={v>=0?'#34d399':'#fb7185'} strokeWidth={config.histogramWidth||2}/>:null):<path key={i} d={line(series)} fill="none" stroke={i===0&&config.color?config.color:i===1&&config.signalColor?config.signalColor:calc.colors[i]} strokeWidth={i===1?config.signalWidth||2:config.lineWidth||2} vectorEffect="non-scaling-stroke"/>)}
+      {calc.lines.map((series,i)=>i===calc.histogram?series.map((v,j)=>Number.isFinite(v)?<line key={j} x1={x(j)} x2={x(j)} y1={y(0)} y2={y(v)} stroke={v>=0?'#34d399':'#fb7185'} strokeWidth={config.histogramWidth||2}/>:null):name==="Price Momentum Oscillator"&&i===0?series.map((v,j)=>j>0&&j>=firstVisible&&j<=lastVisible&&Number.isFinite(v)&&Number.isFinite(series[j-1])?<line key={j} x1={x(j-1)} y1={y(series[j-1])} x2={x(j)} y2={y(v)} stroke={v>=series[j-1]?config.color||calc.colors[0]:config.fallingColor||"#f97316"} strokeWidth={config.lineWidth||2} vectorEffect="non-scaling-stroke"/>:null):<path key={i} strokeDasharray={name==="Price Momentum Oscillator"&&i===1?"4 4":undefined} d={line(series)} fill="none" stroke={i===0&&config.color?config.color:i===1&&config.signalColor?config.signalColor:calc.colors[i]} strokeWidth={i===1?config.signalWidth||2:config.lineWidth||2} vectorEffect="non-scaling-stroke"/>)}
       </g>
       {crosshairTime!=null&&(()=>{const idx=candles.findIndex(c=>Number((c as any).time)===crosshairTime);if(idx<0)return null;const cx=x(idx);return cx>=0&&cx<=width?<line x1={cx} x2={cx} y1={0} y2={height} stroke="#94a3b8" strokeDasharray="4 3" strokeWidth="1" vectorEffect="non-scaling-stroke" pointerEvents="none"/>:null;})()}
     </svg>}

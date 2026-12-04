@@ -42,6 +42,7 @@ function formatChartDateTime(time: UTCTimestamp) {
 }
 
 type FiboLevel = {
+  description?: string;
   id: string;
   value: number;
   enabled: boolean;
@@ -871,6 +872,12 @@ if (o.type === "FIBO") {
 
       ctx.fillStyle = level.color;
       ctx.fillText(String(level.value), x1 - 55, yy);
+      if (level.description?.trim()) {
+        ctx.save();
+        ctx.textAlign = "left";
+        ctx.fillText(level.description.trim(), x1 + 6, yy - 8);
+        ctx.restore();
+      }
     });
 }
 
@@ -1953,7 +1960,7 @@ if (o.type === "FIBO") {
     <>
       {selectedFibo && (
         <div
-          className="absolute z-[100] w-[300px] rounded-2xl border border-white/10 bg-[#07111f]/95 p-4 text-white shadow-2xl backdrop-blur"
+          className="absolute z-[100] w-[420px] max-w-full rounded-2xl border border-white/10 bg-[#07111f]/95 p-4 text-white shadow-2xl backdrop-blur"
           style={{ left: fiboPanelPos.x, top: fiboPanelPos.y }}
           onMouseDown={(e) => e.stopPropagation()}
         >
@@ -1982,7 +1989,7 @@ if (o.type === "FIBO") {
             {fiboLevels.map((level) => (
               <div
                 key={level.id}
-                className="grid grid-cols-[20px_1fr_48px] items-center gap-2"
+                className="grid grid-cols-[20px_90px_minmax(0,1fr)_48px] items-center gap-2"
               >
                 <input
                   type="checkbox"
@@ -2021,6 +2028,15 @@ if (o.type === "FIBO") {
                   className="rounded-lg border border-white/10 bg-black/30 px-3 py-2 text-sm text-white outline-none focus:border-sky-400/40"
                 />
 
+                <input
+                  type="text"
+                  aria-label={`Opis poziomu ${level.value}`}
+                  placeholder="Opis..."
+                  maxLength={80}
+                  value={level.description ?? ""}
+                  onChange={(e) => setFiboLevels(prev => prev.map(x => x.id === level.id ? {...x, description: e.target.value} : x))}
+                  className="min-w-0 rounded-lg border border-white/10 bg-black/30 px-2 py-2 text-sm text-white"
+                />
                 <input
                   type="color"
                   value={level.color}
