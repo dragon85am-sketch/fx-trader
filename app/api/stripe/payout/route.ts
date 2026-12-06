@@ -3,9 +3,6 @@ import Stripe from "stripe";
 import { prisma } from "@/lib/prisma";
 import { requireAuth } from "@/lib/auth";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
-  
-});
 
 export async function POST(req: Request) {
   try {
@@ -29,6 +26,12 @@ export async function POST(req: Request) {
     }
 
     // 💸 transfer (ważne: amount w centach)
+    const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+    if (!stripeSecretKey) {
+      throw new Error("Brak STRIPE_SECRET_KEY w zmiennych środowiskowych");
+    }
+    const stripe = new Stripe(stripeSecretKey);
+
     const transfer = await stripe.transfers.create({
       amount: amount * 100,
       currency: "eur",

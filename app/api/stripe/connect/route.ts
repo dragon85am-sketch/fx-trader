@@ -3,7 +3,6 @@ import Stripe from "stripe";
 import { prisma } from "@/lib/prisma";
 import { requireAuth } from "@/lib/auth";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
 export async function POST() {
   try {
@@ -37,6 +36,12 @@ export async function POST() {
       process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
 
     console.log("CONNECT APP URL:", appUrl);
+
+    const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+    if (!stripeSecretKey) {
+      throw new Error("Brak STRIPE_SECRET_KEY w zmiennych środowiskowych");
+    }
+    const stripe = new Stripe(stripeSecretKey);
 
     let accountId = user.stripeAccountId;
 

@@ -6,7 +6,6 @@ import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/auth";
 import { sendEmail } from "@/lib/email";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
 type PatchContext = {
   params: Promise<{ id: string }>;
@@ -168,6 +167,12 @@ export async function PATCH(req: Request, { params }: PatchContext) {
           }
 
           // Sprawdzenie konta Stripe Connect
+          const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+          if (!stripeSecretKey) {
+            throw new Error("Brak STRIPE_SECRET_KEY w zmiennych środowiskowych");
+          }
+          const stripe = new Stripe(stripeSecretKey);
+
           const account = await stripe.accounts.retrieve(
             user.stripeAccountId
           );

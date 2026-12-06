@@ -4,7 +4,6 @@ import { sendEmail } from "@/lib/email";
 import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/auth";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
 type Context = {
   params: Promise<{
@@ -67,6 +66,12 @@ export async function POST(
         }
       );
     }
+
+    const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+    if (!stripeSecretKey) {
+      throw new Error("Brak STRIPE_SECRET_KEY w zmiennych środowiskowych");
+    }
+    const stripe = new Stripe(stripeSecretKey);
 
     const transfer = await stripe.transfers.create({
       amount: Math.round(payout.amount * 100),

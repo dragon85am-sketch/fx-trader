@@ -2,14 +2,7 @@ import { NextResponse } from "next/server";
 import Stripe from "stripe";
 import { requireAuth } from "@/lib/auth";
 
-const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
 const appUrl = process.env.NEXT_PUBLIC_APP_URL;
-
-if (!stripeSecretKey) {
-  throw new Error("Brak STRIPE_SECRET_KEY w zmiennych środowiskowych");
-}
-
-const stripe = new Stripe(stripeSecretKey);
 
 export async function POST() {
   try {
@@ -31,6 +24,12 @@ export async function POST() {
     }
 
     const userId = auth.user.userId;
+
+    const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+    if (!stripeSecretKey) {
+      throw new Error("Brak STRIPE_SECRET_KEY w zmiennych środowiskowych");
+    }
+    const stripe = new Stripe(stripeSecretKey);
 
     const session = await stripe.checkout.sessions.create({
       mode: "subscription",

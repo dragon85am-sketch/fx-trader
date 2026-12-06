@@ -9,7 +9,8 @@ import { requireAdmin } from "@/lib/auth";
 
 import Stripe from "stripe";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
+export const dynamic = "force-dynamic";
+
 
 
 type AdminUserRow = {
@@ -67,6 +68,12 @@ export default async function AdminPage() {
   if (!auth.ok) {
     redirect("/dashboard");
   }
+
+  const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+  if (!stripeSecretKey) {
+    throw new Error("Brak STRIPE_SECRET_KEY w zmiennych środowiskowych");
+  }
+  const stripe = new Stripe(stripeSecretKey);
 
   const [
   users,

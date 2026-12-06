@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import Stripe from "stripe";
 import { requireAdmin } from "@/lib/auth";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
 export async function GET() {
   try {
@@ -11,6 +10,12 @@ export async function GET() {
     if (!auth.ok) {
       return auth.response;
     }
+
+    const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+    if (!stripeSecretKey) {
+      throw new Error("Brak STRIPE_SECRET_KEY w zmiennych środowiskowych");
+    }
+    const stripe = new Stripe(stripeSecretKey);
 
     const balance = await stripe.balance.retrieve();
 

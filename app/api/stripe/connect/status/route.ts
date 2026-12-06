@@ -3,9 +3,6 @@ import Stripe from "stripe";
 import { prisma } from "@/lib/prisma";
 import { requireAuth } from "@/lib/auth";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
-  
-});
 
 export async function GET() {
   try {
@@ -28,6 +25,12 @@ export async function GET() {
         requirements: [],
       });
     }
+
+    const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+    if (!stripeSecretKey) {
+      throw new Error("Brak STRIPE_SECRET_KEY w zmiennych środowiskowych");
+    }
+    const stripe = new Stripe(stripeSecretKey);
 
     const account = await stripe.accounts.retrieve(user.stripeAccountId);
 
