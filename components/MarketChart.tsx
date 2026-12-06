@@ -1240,6 +1240,7 @@ externalCrosshairTime,
   syncKeyRef.current = chartSyncKey(symbol, tf, renko, heikinAshi);
   const syncBarsRef = React.useRef<SyncCandle[] | null>(null);
   const syncFrameRef = React.useRef<number | null>(null);
+  const syncLastSnapshotRef = React.useRef<OscillatorChartSnapshot | null>(null);
   const publishOscillatorSnapshot = React.useCallback(() => {
     if (!syncCallbackRef.current || syncFrameRef.current !== null) return;
     syncFrameRef.current = requestAnimationFrame(() => {
@@ -1254,12 +1255,19 @@ externalCrosshairTime,
       }
       const bars = syncBarsRef.current;
       const left = ts.logicalToCoordinate(0 as any), right = ts.logicalToCoordinate(1 as any);
-      syncCallbackRef.current({
+      const next: OscillatorChartSnapshot = {
         key: syncKeyRef.current, candles: bars,
-        x: bars.map(c => { const x = ts.timeToCoordinate(c.time as UTCTimestamp); return x === null ? null : Number(x); }),
+        x: bars.map(c => { const x = ts.timeToCoordinate(c.time as UTCTimestamp); return x === null || !Number.isFinite(Number(x)) ? null : Number(x); }),
         plotWidth: ts.width(), chartWidth: el.clientWidth,
+        plotOffset: chart.priceScale("left").width(), chartElement: el,
         barSpacing: left === null || right === null ? 0 : Math.abs(Number(right) - Number(left)),
-      });
+      };
+      const prev = syncLastSnapshotRef.current;
+      if (prev && prev.key === next.key && prev.candles === next.candles && prev.chartElement === el &&
+          prev.plotWidth === next.plotWidth && prev.chartWidth === next.chartWidth && prev.plotOffset === next.plotOffset &&
+          prev.barSpacing === next.barSpacing && prev.x.length === next.x.length && prev.x.every((v,i)=>v===next.x[i])) return;
+      syncLastSnapshotRef.current = next;
+      syncCallbackRef.current(next);
     });
   }, []);
   const invalidateOscillatorData = React.useCallback(() => {
@@ -1267,8 +1275,17 @@ externalCrosshairTime,
     publishOscillatorSnapshot();
   }, [publishOscillatorSnapshot]);
   React.useEffect(() => {
+    syncLastSnapshotRef.current = null;
     invalidateOscillatorData();
   }, [onOscillatorSnapshot, symbol, tf, renko, heikinAshi, renkoBoxSize, invalidateOscillatorData]);
+  // Range events may precede the final canvas layout (price-scale width, fit,
+  // follow-live or a presentation switch). Re-read geometry while panels are
+  // active, with snapshot deduplication so idle frames do not re-render React.
+  React.useEffect(() => {
+    if (!onOscillatorSnapshot) return;
+    const timer = window.setInterval(publishOscillatorSnapshot, 150);
+    return () => window.clearInterval(timer);
+  }, [onOscillatorSnapshot, publishOscillatorSnapshot]);
 
   const frozenAnchorTimeRef = React.useRef<UTCTimestamp | null>(null);
   // Aktualna kotwica boxów TP/SL/ENTRY. Używana także podczas pan/zoom/fit.
@@ -2682,6 +2699,7 @@ kineticScroll: {
       if (syncFrameRef.current !== null) cancelAnimationFrame(syncFrameRef.current);
       syncFrameRef.current = null;
       syncBarsRef.current = null;
+      syncLastSnapshotRef.current = null;
 
       try {
         (chart.timeScale() as any).unsubscribeVisibleTimeRangeChange?.(onRangeChange);
@@ -2759,6 +2777,7 @@ kineticScroll: {
 
     if (!safeRaw.length) {
       candleSeries.setData([]);
+      invalidateOscillatorData();
       setZoneRects([]);
       setOverlayLines([]);
       setZoneLabels([]);
@@ -2838,6 +2857,7 @@ kineticScroll: {
     }
 
     candleSeries.setData(chartData);
+    invalidateOscillatorData();
     presentationModeRef.current = modeNow;
 
     // Follow Live OFF / detached means data is allowed to change, viewport is not.
@@ -3157,6 +3177,7 @@ kineticScroll: {
     followLatestBar,
     snapshotLogicalViewport,
     restoreLogicalViewport,
+    invalidateOscillatorData,
   ]);
 
   React.useEffect(() => {
@@ -3287,6 +3308,7 @@ kineticScroll: {
         }
       } catch {}
 
+      invalidateOscillatorData();
       lastBarTimeRef.current = renkoData[renkoData.length - 1]?.time as UTCTimestamp;
 
       const lastClose = toNum((renkoData[renkoData.length - 1] as any)?.close);
@@ -3321,6 +3343,7 @@ kineticScroll: {
         ? snapshotLogicalViewport()
         : null;
       candleSeries.setData(ha);
+      invalidateOscillatorData();
       restoreLogicalViewport(lockedViewport);
       lastBarTimeRef.current = ha[ha.length - 1]?.time as UTCTimestamp;
 
@@ -3344,6 +3367,7 @@ kineticScroll: {
     // the cursor to that stale last candle.
     displayCacheRef.current = safeRaw;
     candleSeries.update(lc);
+    invalidateOscillatorData();
     lastBarTimeRef.current = lc.time as UTCTimestamp;
 
     const ds = displayCacheRef.current;
@@ -3381,6 +3405,7 @@ kineticScroll: {
     followLatestBar,
     snapshotLogicalViewport,
     restoreLogicalViewport,
+    invalidateOscillatorData,
   ]);
 
   const bandStyle = (kind: "TP1" | "TP2" | "TP3" | "SL" | "ENTRY") => {

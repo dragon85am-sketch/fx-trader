@@ -1,6 +1,6 @@
 "use client";
 import React from "react";
-import { syncCandleIndex, syncTimeAtX, syncVisibleIndices, type SyncCandle, type OscillatorChartSnapshot } from "./oscillator-chart-sync";
+import { syncCandleIndex, syncTimeAtX, syncVisibleIndices, syncProjection, syncProjectX, syncUnprojectX, syncClipBounds, type SyncProjection, type SyncCandle, type OscillatorChartSnapshot } from "./oscillator-chart-sync";
 
 export const OSCILLATORS = ["RSI", "MACD", "Stochastic", "ADX", "ATR", "CCI", "Williams %R", "Momentum", "ROC", "Rate of Change", "Awesome Oscillator", "Accelerator Oscillator", "Bulls Power", "Bears Power", "OsMA", "Bollinger Bands Width", "Vortex", "DeMarker", "Aroon", "Price Momentum Oscillator"] as const;
 export type OscillatorName = (typeof OSCILLATORS)[number];
@@ -54,16 +54,43 @@ export function calculate(name:OscillatorName,c:Candle[],settings:OscillatorSett
 }
 export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCrosshairTimeChange}:{snapshot:OscillatorChartSnapshot|null;active:OscillatorName[];onRemove:(n:OscillatorName)=>void;crosshairTime?:number|null;onCrosshairTimeChange?:(time:number|null)=>void}) {
  const candles = snapshot?.candles ?? EMPTY_CANDLES;
+ const panelsRef = React.useRef<HTMLDivElement>(null);
+ const [projection,setProjection]=React.useState<SyncProjection|null>(null);
+ const chartAnchor=snapshot?.chartElement;
+ const chartWidth=snapshot?.chartWidth??0;
+ const chartPlotOffset=snapshot?.plotOffset??0;
+ const hasPlot=!!snapshot&&candles.length>0&&snapshot.plotWidth>0;
+ // Both panes share the rendered chart's physical pixel geometry, even when
+ // their CSS width, borders, or fullscreen layout differ. Never stretch a
+ // Renko history to the right edge of the SVG.
+ React.useLayoutEffect(()=>{
+   const panels=panelsRef.current, chart=chartAnchor;
+   if(!panels || !chart || !hasPlot || !active.length){setProjection(null);return;}
+   const measure=()=>{
+     const svg=panels.querySelector<SVGSVGElement>('svg[data-oscillator-plot]');
+     if(!svg){setProjection(null);return;}
+     const a=chart.getBoundingClientRect(), b=svg.getBoundingClientRect();
+     const next=syncProjection(a.left,a.width,chartWidth,chartPlotOffset,b.left,b.width);
+     setProjection(prev=>prev&&next&&prev.width===next.width&&prev.origin===next.origin&&prev.scale===next.scale?prev:next);
+   };
+   measure();
+   const observer=new ResizeObserver(measure);
+   observer.observe(panels); observer.observe(chart);
+   window.addEventListener('resize',measure);
+   return ()=>{observer.disconnect();window.removeEventListener('resize',measure);};
+ },[chartAnchor,chartWidth,chartPlotOffset,hasPlot,active.length]);
  const [settings,setSettings]=React.useState<Partial<Record<OscillatorName,OscillatorSettings>>>({});
  const [editing,setEditing]=React.useState<OscillatorName|null>(null);
  React.useEffect(()=>{try{const saved=localStorage.getItem("fx-scanner-oscillator-settings-v1");if(saved)setSettings(JSON.parse(saved));}catch{}},[]);
  const change=(name:OscillatorName,patch:Partial<OscillatorSettings>)=>setSettings(prev=>{const next={...prev,[name]:{...defaultsFor(name),...prev[name],...patch}};try{localStorage.setItem("fx-scanner-oscillator-settings-v1",JSON.stringify(next));}catch{}return next;});
  const data=React.useMemo(()=>active.map(name=>({name,config:{...defaultsFor(name),...settings[name]},calc:calculate(name,candles,{...defaultsFor(name),...settings[name]})})),[active,candles,settings]);
  if(!active.length)return null;
- return <div className="mt-2 w-full min-w-0 space-y-2" aria-label="Panele oscylatorów">
+ return <div ref={panelsRef} data-oscillator-sync="v2" className="mt-2 w-full min-w-0 space-y-2" aria-label="Panele oscylatorów">
  {data.map(({name,calc,config})=>{
-  const width=Math.max(1,snapshot?.chartWidth ?? 900),height=160,pad=8;
-  const plotWidth=Math.max(0,Math.min(width,snapshot?.plotWidth ?? 0));
+  const width=Math.max(1,projection?.width ?? snapshot?.chartWidth ?? 900),height=160,pad=8;
+  const [plotLeft,plotRight]=projection&&snapshot?syncClipBounds(projection,snapshot):[0,0];
+  // Draw only within the main chart plot, not inside its price-axis margin.
+  const plotWidth=Math.max(0,plotRight-plotLeft);
   const levels=calc.levels??[];
   const [firstVisible,lastVisible]=snapshot ? syncVisibleIndices(snapshot) : [0,-1];
   const visibleSamples=calc.lines.flatMap(l=>l.slice(firstVisible,lastVisible+1).filter(Number.isFinite));
@@ -85,7 +112,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
   if(max<=min){const margin=Math.max(Math.abs(max)*0.05,1e-8);min-=margin;max+=margin;}
   const span=max-min;
   const y=(v:number)=>pad+(max-v)/span*(height-2*pad);
-  const x=(i:number)=>snapshot?.x[i] ?? NaN;
+  const x=(i:number)=>projection&&snapshot?syncProjectX(projection,snapshot.x[i]??null):NaN;
   const line=(values:number[])=>{
     let path="", started=false;
     for(let i=firstVisible;i<=lastVisible;i++) {
@@ -100,7 +127,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
   const hasSignal=["Price Momentum Oscillator","MACD","OsMA","Awesome Oscillator","Accelerator Oscillator"].includes(name);
   const hasLevels=["RSI","Stochastic","CCI","Williams %R","DeMarker","ADX","Aroon"].includes(name);
   return <div key={name} className="overflow-hidden rounded-xl border border-sky-400/25 bg-[#081426]">
-    <div className="flex items-center justify-between border-b border-sky-400/10 px-3 py-1.5"><span className="text-xs font-bold text-slate-100">{name} <span className="ml-2 text-cyan-300">{Number.isFinite(last)?last.toFixed(name==="Price Momentum Oscillator"?4:2):'—'}</span></span><div className="flex items-center gap-2"><button type="button" onClick={()=>setEditing(v=>v===name?null:name)} title={`Ustawienia ${name}`} aria-label={`Ustawienia ${name}`} className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white">⚙</button><button type="button" onClick={()=>onRemove(name)} title={`Usuń ${name}`} className="rounded px-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label={`Usuń ${name}`}>×</button></div></div>
+    <div className="flex items-center justify-between border-b border-sky-400/10 px-3 py-1.5"><span className="text-xs font-bold text-slate-100">{name} <span title="Universal Oscillator Sync V2" className="ml-1 text-[9px] font-normal text-slate-400">SYNC V2</span> <span className="ml-2 text-cyan-300">{Number.isFinite(last)?last.toFixed(name==="Price Momentum Oscillator"?4:2):'—'}</span></span><div className="flex items-center gap-2"><button type="button" onClick={()=>setEditing(v=>v===name?null:name)} title={`Ustawienia ${name}`} aria-label={`Ustawienia ${name}`} className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white">⚙</button><button type="button" onClick={()=>onRemove(name)} title={`Usuń ${name}`} className="rounded px-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label={`Usuń ${name}`}>×</button></div></div>
     {editing===name&&<div className="flex flex-wrap items-end gap-3 border-b border-sky-400/20 bg-[#10243e] p-3">
       {([...(name==="Price Momentum Oscillator"?[]:["period"]),...(hasSignal?["fast","slow"]:[]),...(["MACD","OsMA","Price Momentum Oscillator"].includes(name)?["signal"]:[]),...(name==="Stochastic"?["smooth"]:[]),...(hasLevels?["lower","upper"]:[])] as OscillatorNumericSetting[]).map(key=><label key={key} className="flex flex-col gap-1 text-[11px] text-slate-300"><span>{{period:"Okres",fast:"Fast",slow:"Slow",signal:"Signal",smooth:"Wygładzanie",lower:"Poziom dolny",upper:"Poziom górny"}[key]}</span><input type="number" min={key==="lower"||key==="upper"?-200:1} max={key==="lower"||key==="upper"?200:300} value={config[key]} onChange={e=>change(name,{[key]:Number(e.target.value)})} className="w-20 rounded border border-sky-400/30 bg-[#071426] px-2 py-1.5 text-white"/></label>)}
       <label className="flex flex-col gap-1 text-[11px] text-slate-300">Kolor<input type="color" value={config.color||calc.colors[0]} onChange={e=>change(name,{color:e.target.value})} className="h-8 w-12 cursor-pointer rounded bg-transparent"/></label>
@@ -126,8 +153,8 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
       <button type="button" className="rounded border border-sky-400/30 px-3 py-1.5 text-xs text-slate-200" onClick={()=>change(name,defaultsFor(name))}>Reset</button>
       <button type="button" className="rounded bg-sky-600 px-3 py-1.5 text-xs text-white" onClick={()=>setEditing(null)}>Gotowe</button>
     </div>}
-    {!snapshot||!candles.length||plotWidth<=0?<p className="p-4 text-xs text-slate-400">Oczekiwanie na dane wykresu...</p>:<svg onMouseMove={e=>{const rect=e.currentTarget.getBoundingClientRect();const px=(e.clientX-rect.left)*width/Math.max(1,rect.width);onCrosshairTimeChange?.(syncTimeAtX(snapshot,px));}} onMouseLeave={()=>onCrosshairTimeChange?.(null)} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block h-[148px] w-full" role="img" aria-label={`Wykres ${name}`}>
-      <defs><clipPath id={`fx-osc-clip-${OSCILLATORS.indexOf(name)}`}><rect x="0" y="0" width={plotWidth} height={height}/></clipPath></defs>
+    {!snapshot||!candles.length||snapshot.plotWidth<=0?<p className="p-4 text-xs text-slate-400">Oczekiwanie na dane wykresu...</p>:<svg data-oscillator-plot="true" onMouseMove={e=>{const rect=e.currentTarget.getBoundingClientRect();const px=(e.clientX-rect.left)*width/Math.max(1,rect.width);onCrosshairTimeChange?.(projection?syncTimeAtX(snapshot,syncUnprojectX(projection,px)):null);}} onMouseLeave={()=>onCrosshairTimeChange?.(null)} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block h-[148px] w-full" role="img" aria-label={`Wykres ${name}`}>
+      <defs><clipPath id={`fx-osc-clip-${OSCILLATORS.indexOf(name)}`}><rect x={plotLeft} y="0" width={plotWidth} height={height}/></clipPath></defs>
       {[0.25,0.5,0.75].map(v=><line key={v} x1="0" x2={width} y1={height*v} y2={height*v} stroke="#25334a" strokeDasharray="3 5"/>)}
       {config.showLevels!==false&&levels.map((v,i)=>{
         const levelY=y(v);
@@ -142,7 +169,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
       <g clipPath={`url(#fx-osc-clip-${OSCILLATORS.indexOf(name)})`}>
       {calc.lines.map((series,i)=>i===calc.histogram?series.map((v,j)=>j>=firstVisible&&j<=lastVisible&&Number.isFinite(v)&&Number.isFinite(x(j))?<line key={j} x1={x(j)} x2={x(j)} y1={y(0)} y2={y(v)} stroke={v>=0?'#34d399':'#fb7185'} strokeWidth={config.histogramWidth||2}/>:null):name==="Price Momentum Oscillator"&&i===0?series.map((v,j)=>j>0&&j>=firstVisible&&j<=lastVisible&&Number.isFinite(v)&&Number.isFinite(series[j-1])&&Number.isFinite(x(j))&&Number.isFinite(x(j-1))?<line key={j} x1={x(j-1)} y1={y(series[j-1])} x2={x(j)} y2={y(v)} stroke={v>=series[j-1]?config.color||calc.colors[0]:config.fallingColor||"#f97316"} strokeWidth={config.lineWidth||2} vectorEffect="non-scaling-stroke"/>:null):<path key={i} strokeDasharray={name==="Price Momentum Oscillator"&&i===1?"4 4":undefined} d={line(series)} fill="none" stroke={i===0&&config.color?config.color:i===1&&config.signalColor?config.signalColor:calc.colors[i]} strokeWidth={i===1?config.signalWidth||2:config.lineWidth||2} vectorEffect="non-scaling-stroke"/>)}
       </g>
-      {crosshairTime!=null&&(()=>{const idx=hoverIndex;if(idx<0)return null;const cx=x(idx);return cx>=0&&cx<plotWidth?<line x1={cx} x2={cx} y1={0} y2={height} stroke="#94a3b8" strokeDasharray="4 3" strokeWidth="1" vectorEffect="non-scaling-stroke" pointerEvents="none"/>:null;})()}
+      {crosshairTime!=null&&(()=>{const idx=hoverIndex;if(idx<0)return null;const cx=x(idx);return cx>=plotLeft&&cx<plotRight?<line x1={cx} x2={cx} y1={0} y2={height} stroke="#94a3b8" strokeDasharray="4 3" strokeWidth="1" vectorEffect="non-scaling-stroke" pointerEvents="none"/>:null;})()}
     </svg>}
   </div>;
  })}
