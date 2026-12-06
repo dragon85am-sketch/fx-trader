@@ -3,6 +3,7 @@
 // FX TRADE VANTAGE-SMOOTH V5.1: stable viewport/RENKO + low-latency interaction.
 
 import React from "react";
+import { chartSyncKey, type OscillatorChartSnapshot, type SyncCandle } from "./oscillator-chart-sync";
 import DrawingsLayer, { type DrawTool, type TradeZoneCanvasSpec } from "./DrawingsLayer";
 import {
   createChart,
@@ -121,6 +122,7 @@ type Props = {
   externalCrosshairTime?: number | null;
   onVisibleLogicalRangeChange?: (range: { from: number; to: number } | null) => void;
   onChartPlotWidthChange?: (plotWidth: number) => void;
+  onOscillatorSnapshot?: (snapshot: OscillatorChartSnapshot) => void;
 };
 
 /* =========================
@@ -1088,6 +1090,7 @@ patternsEnabled = false,
 fullscreenMode = false,
 onVisibleLogicalRangeChange,
 onChartPlotWidthChange,
+onOscillatorSnapshot,
 onCrosshairTimeChange,
 externalCrosshairTime,
 }: Props) {
@@ -1228,6 +1231,45 @@ externalCrosshairTime,
   const latestLiveKeyRef = React.useRef<string>("");
   const displayCacheRef = React.useRef<CandlestickData[]>([]);
 
+  // Read the actual rendered series (including live updates), not the raw OHLC
+  // cache: Renko may have multiple bricks per source time, and the series can
+  // retain more history than rawCacheRef after an incremental update.
+  const syncCallbackRef = React.useRef(onOscillatorSnapshot);
+  syncCallbackRef.current = onOscillatorSnapshot;
+  const syncKeyRef = React.useRef("");
+  syncKeyRef.current = chartSyncKey(symbol, tf, renko, heikinAshi);
+  const syncBarsRef = React.useRef<SyncCandle[] | null>(null);
+  const syncFrameRef = React.useRef<number | null>(null);
+  const publishOscillatorSnapshot = React.useCallback(() => {
+    if (!syncCallbackRef.current || syncFrameRef.current !== null) return;
+    syncFrameRef.current = requestAnimationFrame(() => {
+      syncFrameRef.current = null;
+      const chart = chartRef.current, series = candleSeriesRef.current, el = containerRef.current;
+      if (!chart || !series || !el || !syncCallbackRef.current) return;
+      const ts = chart.timeScale();
+      if (!syncBarsRef.current) {
+        syncBarsRef.current = series.data().flatMap(c =>
+          "open" in c && typeof c.time === "number" && [c.open,c.high,c.low,c.close,c.time].every(Number.isFinite)
+            ? [{time:Number(c.time),open:c.open,high:c.high,low:c.low,close:c.close}] : []);
+      }
+      const bars = syncBarsRef.current;
+      const left = ts.logicalToCoordinate(0 as any), right = ts.logicalToCoordinate(1 as any);
+      syncCallbackRef.current({
+        key: syncKeyRef.current, candles: bars,
+        x: bars.map(c => { const x = ts.timeToCoordinate(c.time as UTCTimestamp); return x === null ? null : Number(x); }),
+        plotWidth: ts.width(), chartWidth: el.clientWidth,
+        barSpacing: left === null || right === null ? 0 : Math.abs(Number(right) - Number(left)),
+      });
+    });
+  }, []);
+  const invalidateOscillatorData = React.useCallback(() => {
+    syncBarsRef.current = null;
+    publishOscillatorSnapshot();
+  }, [publishOscillatorSnapshot]);
+  React.useEffect(() => {
+    invalidateOscillatorData();
+  }, [onOscillatorSnapshot, symbol, tf, renko, heikinAshi, renkoBoxSize, invalidateOscillatorData]);
+
   const frozenAnchorTimeRef = React.useRef<UTCTimestamp | null>(null);
   // Aktualna kotwica boxów TP/SL/ENTRY. Używana także podczas pan/zoom/fit.
   const zoneAnchorTimeRef = React.useRef<UTCTimestamp | null>(null);
@@ -1365,15 +1407,52 @@ externalCrosshairTime,
     alphaCrosshairRafRef.current = requestAnimationFrame(() => {
       alphaCrosshairRafRef.current = null;
       const value = pendingAlphaCrosshairRef.current;
-      if (value) { setAlphaCrosshair(value); onCrosshairTimeChangeRef.current?.(value.time); }
+      if (!value) return;
+      if (syncCallbackRef.current) {
+        const ts = chartRef.current?.timeScale();
+        const time = ts && value.x >= 0 && value.x < ts.width() ? ts.coordinateToTime(value.x) : null;
+        const bar = typeof time === "number" ? syncBarsRef.current?.find(c => c.time === time) : undefined;
+        const x = bar && ts ? ts.timeToCoordinate(bar.time as UTCTimestamp) : null;
+        if (bar && x !== null) {
+          setAlphaCrosshair({...value, x: Number(x), time: bar.time});
+          onCrosshairTimeChangeRef.current?.(bar.time);
+        } else {
+          setAlphaCrosshair(value);
+          onCrosshairTimeChangeRef.current?.(null);
+        }
+      } else {
+        setAlphaCrosshair(value);
+        onCrosshairTimeChangeRef.current?.(value.time);
+      }
     });
   }, []);
+  const hadExternalCrosshair = React.useRef(false);
+  const clearAlphaCrosshair = React.useCallback(() => {
+    if (alphaCrosshairRafRef.current !== null) cancelAnimationFrame(alphaCrosshairRafRef.current);
+    alphaCrosshairRafRef.current = null;
+    pendingAlphaCrosshairRef.current = null;
+    setAlphaCrosshair(null);
+    onCrosshairTimeChangeRef.current?.(null);
+  }, []);
+  React.useEffect(() => () => {
+    if (alphaCrosshairRafRef.current !== null) cancelAnimationFrame(alphaCrosshairRafRef.current);
+  }, []);
   React.useEffect(()=>{
-    if(externalCrosshairTime==null)return;
     const chart=chartRef.current,series=candleSeriesRef.current;
     if(!chart||!series)return;
-    try{const bars=displayCacheRef.current??[];const closest=bars.reduce((best:any,c:any)=>Math.abs(Number(c.time)-externalCrosshairTime)<Math.abs(Number(best?.time??Infinity)-externalCrosshairTime)?c:best,null as any);if(closest)(chart as any).setCrosshairPosition(closest.close,closest.time,series);}catch{}
-  },[externalCrosshairTime]);
+    if(externalCrosshairTime==null) {
+      if (hadExternalCrosshair.current) chart.clearCrosshairPosition();
+      hadExternalCrosshair.current = false;
+      return;
+    }
+    try {
+      const bar=series.data().find(c => "close" in c && Number(c.time) === externalCrosshairTime);
+      if (!bar || !("close" in bar)) { chart.clearCrosshairPosition(); return; }
+      hadExternalCrosshair.current = true;
+      setAlphaCrosshair(null);
+      chart.setCrosshairPosition(bar.close,bar.time,series);
+    } catch {}
+  },[externalCrosshairTime, symbol, tf, renko, heikinAshi]);
   const lastIndicatorLiveUpdateRef = React.useRef(0);
   const rightOffset = rightPadOn ? 28 : 10;
 
@@ -2535,6 +2614,7 @@ kineticScroll: {
     drawingTimelineSeriesRef.current = drawingTimelineSeries;
 
     const onRangeChange = () => {
+      publishOscillatorSnapshot();
       onChartPlotWidthChangeRef.current?.(chart.timeScale().width());
       const logical = chart.timeScale().getVisibleLogicalRange();
       onVisibleLogicalRangeChangeRef.current?.(logical ? { from: Number(logical.from), to: Number(logical.to) } : null);
@@ -2584,6 +2664,9 @@ kineticScroll: {
       (chart.timeScale() as any).subscribeVisibleLogicalRangeChange?.(onRangeChange);
     } catch {}
 
+    candleSeries.subscribeDataChanged(invalidateOscillatorData);
+    chart.timeScale().subscribeSizeChange(publishOscillatorSnapshot);
+
     const ro = new ResizeObserver(() => {
       chart.applyOptions({ width: el.clientWidth || 800, height });
       scheduleOverlayRefresh();
@@ -2594,6 +2677,11 @@ kineticScroll: {
 
     return () => {
       ro.disconnect();
+      candleSeries.unsubscribeDataChanged(invalidateOscillatorData);
+      chart.timeScale().unsubscribeSizeChange(publishOscillatorSnapshot);
+      if (syncFrameRef.current !== null) cancelAnimationFrame(syncFrameRef.current);
+      syncFrameRef.current = null;
+      syncBarsRef.current = null;
 
       try {
         (chart.timeScale() as any).unsubscribeVisibleTimeRangeChange?.(onRangeChange);
@@ -2639,7 +2727,7 @@ kineticScroll: {
         crossedIdx: null,
       });
     };
-  }, [clearTradeLineSeries, height, rightOffset]);
+  }, [clearTradeLineSeries, height, rightOffset, invalidateOscillatorData, publishOscillatorSnapshot]);
 
   React.useEffect(() => {
     const chart = chartRef.current;
@@ -4253,7 +4341,7 @@ kineticScroll: {
             if (!manualPanRef.current && e.pointerType !== "touch")
               updateAlphaCrosshairFromClient(e.clientX, e.clientY);
           }}
-          onPointerLeave={() => setAlphaCrosshair(null)}
+          onPointerLeave={clearAlphaCrosshair}
         >
           <div
             ref={containerRef}

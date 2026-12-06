@@ -14,6 +14,7 @@ import MarketChart, {
   type Zone,
 } from "@/components/MarketChart";
 import type { UTCTimestamp } from "lightweight-charts";
+import { chartSyncKey, type OscillatorChartSnapshot } from "@/components/oscillator-chart-sync";
 import { OSCILLATORS, OscillatorPanels, type OscillatorName } from "@/components/ScannerOscillators";
 
 import {
@@ -2652,8 +2653,15 @@ export default function MarketScannerPage() {
   const [activeOscillators, setActiveOscillators] = React.useState<OscillatorName[]>([]);
   const [oscillatorCrosshairTime, setOscillatorCrosshairTime] = React.useState<number|null>(null);
   const [oscillatorExternalTime, setOscillatorExternalTime] = React.useState<number|null>(null);
-  const [oscillatorPlotWidth, setOscillatorPlotWidth] = React.useState<number | null>(null);
-  const [oscillatorLogicalRange, setOscillatorLogicalRange] = React.useState<{ from: number; to: number } | null>(null);
+  const [oscillatorSnapshot, setOscillatorSnapshot] = React.useState<OscillatorChartSnapshot | null>(null);
+  React.useEffect(() => {
+    setOscillatorExternalTime(null);
+    setOscillatorCrosshairTime(null);
+  }, [selectedSymbol, tf, renko, heikinAshi, renkoBoxSize, renkoSource]);
+  const onMainOscillatorCrosshair = React.useCallback((time: number | null) => {
+    setOscillatorExternalTime(null);
+    setOscillatorCrosshairTime(time);
+  }, []);
   const [favoriteOscillators, setFavoriteOscillators] = React.useState<OscillatorName[]>(["RSI", "MACD", "Stochastic"]);
   React.useEffect(() => {
     try {
@@ -5506,22 +5514,17 @@ if (closedNow.length) {
                   supertrendUpColor={supertrendSettings.upColor}
                   supertrendDownColor={supertrendSettings.downColor}
                   patternsEnabled={patternsEnabled}
-                  onVisibleLogicalRangeChange={setOscillatorLogicalRange}
-                  onChartPlotWidthChange={setOscillatorPlotWidth}
-                  onCrosshairTimeChange={setOscillatorCrosshairTime}
+                  onOscillatorSnapshot={activeOscillators.length ? setOscillatorSnapshot : undefined}
+                  onCrosshairTimeChange={onMainOscillatorCrosshair}
                   externalCrosshairTime={oscillatorExternalTime}
                 />
-                <OscillatorPanels candles={(() => {
-                  // Same live candle that MarketChart receives: replace the current bucket,
-                  // never append a synthetic bar or use a timer-driven price.
-                  const bars = [...selectedCandles];
-                  if (liveCandle) {
-                    const last = bars[bars.length - 1];
-                    if (last && Number(last.time) === Number(liveCandle.time)) bars[bars.length - 1] = liveCandle;
-                    else if (!last || Number(liveCandle.time) > Number(last.time)) bars.push(liveCandle);
-                  }
-                  return bars;
-                })() as any} active={activeOscillators} chartPlotWidth={oscillatorPlotWidth} visibleLogicalRange={oscillatorLogicalRange} crosshairTime={oscillatorExternalTime??oscillatorCrosshairTime} onCrosshairTimeChange={t=>{setOscillatorExternalTime(t);setOscillatorCrosshairTime(t);}} onRemove={n => setActiveOscillators(p => p.filter(x => x !== n))} />
+                <OscillatorPanels
+                  snapshot={oscillatorSnapshot?.key === chartSyncKey(selected.symbol, tf, renko, heikinAshi) ? oscillatorSnapshot : null}
+                  active={activeOscillators}
+                  crosshairTime={oscillatorExternalTime ?? oscillatorCrosshairTime}
+                  onCrosshairTimeChange={t=>{setOscillatorExternalTime(t);setOscillatorCrosshairTime(t);}}
+                  onRemove={n => setActiveOscillators(p => p.filter(x => x !== n))}
+                />
               </div>
 
               <div className={cn("mt-1 w-full min-w-0 lg:hidden", landscapeFullscreen && "hidden")}>

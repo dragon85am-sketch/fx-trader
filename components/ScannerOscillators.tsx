@@ -1,21 +1,22 @@
 "use client";
 import React from "react";
-import type { CandlestickData } from "lightweight-charts";
+import { syncCandleIndex, syncTimeAtX, syncVisibleIndices, type SyncCandle, type OscillatorChartSnapshot } from "./oscillator-chart-sync";
 
 export const OSCILLATORS = ["RSI", "MACD", "Stochastic", "ADX", "ATR", "CCI", "Williams %R", "Momentum", "ROC", "Rate of Change", "Awesome Oscillator", "Accelerator Oscillator", "Bulls Power", "Bears Power", "OsMA", "Bollinger Bands Width", "Vortex", "DeMarker", "Aroon", "Price Momentum Oscillator"] as const;
 export type OscillatorName = (typeof OSCILLATORS)[number];
-type Candle = Pick<CandlestickData, "open" | "high" | "low" | "close">;
+type Candle = SyncCandle;
+const EMPTY_CANDLES: Candle[] = [];
 const avg = (a:number[]) => a.reduce((s,v)=>s+v,0)/a.length;
 const ema = (a:number[],n:number) => {const out:number[]=[]; const k=2/(n+1); a.forEach((v,i)=>out.push(i?out[i-1]+k*(v-out[i-1]):v));return out;};
 const rolling=(a:number[],n:number,fn:(x:number[])=>number)=>a.map((_,i)=>i+1<n?NaN:fn(a.slice(i+1-n,i+1)));
 const divide=(a:number,b:number)=>b===0?0:a/b;
 export type OscillatorSettings = { fallingColor?:string; period:number; fast:number; slow:number; signal:number; smooth:number; lower:number; upper:number; color:string; lineWidth:number; signalWidth:number; histogramWidth:number; signalColor:string; levelWidth:number; levelStyle:"solid"|"dashed"|"dotted"; levelColor:string; showLevels:boolean };
 export const defaultOscillatorSettings: OscillatorSettings = {period:14,fast:12,slow:26,signal:9,smooth:3,lower:30,upper:70,color:"",lineWidth:2,signalWidth:2,histogramWidth:2,signalColor:"",levelWidth:1,levelStyle:"dashed",levelColor:"#64748b",showLevels:true};
-const defaultsFor = (name:OscillatorName):OscillatorSettings => ({...defaultOscillatorSettings,...(name==="Awesome Oscillator"?{fast:5,slow:34}:name==="Price Momentum Oscillator"?{fast:35,slow:20,signal:10,fallingColor:"#f97316"}:{})});
+export const defaultsFor = (name:OscillatorName):OscillatorSettings => ({...defaultOscillatorSettings,...(name==="Awesome Oscillator"?{fast:5,slow:34}:name==="Price Momentum Oscillator"?{fast:35,slow:20,signal:10,fallingColor:"#f97316"}:{})});
 const clampPeriod=(n:number)=>Math.max(1,Math.min(300,Math.round(Number(n)||14)));
 type OscillatorNumericSetting = "period" | "fast" | "slow" | "signal" | "smooth" | "lower" | "upper";
 type OscillatorResult = { lines:number[][]; colors:string[]; levels?:number[]; bounds?:number[]; histogram?:number };
-function calculate(name:OscillatorName,c:Candle[],settings:OscillatorSettings):OscillatorResult {
+export function calculate(name:OscillatorName,c:Candle[],settings:OscillatorSettings):OscillatorResult {
  const period=clampPeriod(settings.period);
  const close=c.map(x=>x.close),high=c.map(x=>x.high),low=c.map(x=>x.low);
  const diff=close.map((x,i)=>i?x-close[i-1]:0);
@@ -51,37 +52,20 @@ function calculate(name:OscillatorName,c:Candle[],settings:OscillatorSettings):O
  const ta=smooth(tr),p=smooth(pd).map((v,i)=>100*divide(v,ta[i])),m=smooth(md).map((v,i)=>100*divide(v,ta[i]));
  const dx=p.map((v,i)=>100*divide(Math.abs(v-m[i]),v+m[i]));return {lines:[smooth(dx),p,m],colors:["#fbbf24","#34d399","#f87171"],levels:[22]};
 }
-export function OscillatorPanels({candles,active,onRemove,visibleLogicalRange,chartPlotWidth,crosshairTime,onCrosshairTimeChange}:{candles:Candle[];active:OscillatorName[];onRemove:(n:OscillatorName)=>void;visibleLogicalRange?:{from:number;to:number}|null; chartPlotWidth?:number|null; crosshairTime?:number|null; onCrosshairTimeChange?:(time:number|null)=>void}) {
- const [panelWidth,setPanelWidth]=React.useState(900);
- const panelRef=React.useRef<HTMLDivElement|null>(null);
- React.useEffect(()=>{
-   const el=panelRef.current;
-   if(!el)return;
-   const observer=new ResizeObserver(entries=>{
-     const w=entries[0]?.contentRect.width;
-     if(w&&Number.isFinite(w))setPanelWidth(w);
-   });
-   observer.observe(el);
-   setPanelWidth(el.clientWidth||900);
-   return ()=>observer.disconnect();
- },[]);
+export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCrosshairTimeChange}:{snapshot:OscillatorChartSnapshot|null;active:OscillatorName[];onRemove:(n:OscillatorName)=>void;crosshairTime?:number|null;onCrosshairTimeChange?:(time:number|null)=>void}) {
+ const candles = snapshot?.candles ?? EMPTY_CANDLES;
  const [settings,setSettings]=React.useState<Partial<Record<OscillatorName,OscillatorSettings>>>({});
  const [editing,setEditing]=React.useState<OscillatorName|null>(null);
  React.useEffect(()=>{try{const saved=localStorage.getItem("fx-scanner-oscillator-settings-v1");if(saved)setSettings(JSON.parse(saved));}catch{}},[]);
  const change=(name:OscillatorName,patch:Partial<OscillatorSettings>)=>setSettings(prev=>{const next={...prev,[name]:{...defaultsFor(name),...prev[name],...patch}};try{localStorage.setItem("fx-scanner-oscillator-settings-v1",JSON.stringify(next));}catch{}return next;});
- const data=active.map(name=>({name,config:{...defaultsFor(name),...settings[name]},calc:calculate(name,candles,{...defaultsFor(name),...settings[name]})}));
+ const data=React.useMemo(()=>active.map(name=>({name,config:{...defaultsFor(name),...settings[name]},calc:calculate(name,candles,{...defaultsFor(name),...settings[name]})})),[active,candles,settings]);
  if(!active.length)return null;
- return <div ref={panelRef} className="mt-2 w-full min-w-0 space-y-2" aria-label="Panele oscylatorów">
+ return <div className="mt-2 w-full min-w-0 space-y-2" aria-label="Panele oscylatorów">
  {data.map(({name,calc,config})=>{
-  const width=900,height=160,pad=8;
+  const width=Math.max(1,snapshot?.chartWidth ?? 900),height=160,pad=8;
+  const plotWidth=Math.max(0,Math.min(width,snapshot?.plotWidth ?? 0));
   const levels=calc.levels??[];
-  // Lightweight Charts uses logical candle indices. Reuse its visible viewport.
-  const range = visibleLogicalRange && visibleLogicalRange.to > visibleLogicalRange.from
-    ? visibleLogicalRange : {from:0,to:Math.max(candles.length-1,1)};
-  // Scale ONLY from values visible on screen. The old 0..1 floor flattened
-  // low-amplitude indicators (BB Width ~0.05 and AO on FX instruments).
-  const firstVisible=Math.max(0,Math.floor(range.from)-1);
-  const lastVisible=Math.min(candles.length-1,Math.ceil(range.to)+1);
+  const [firstVisible,lastVisible]=snapshot ? syncVisibleIndices(snapshot) : [0,-1];
   const visibleSamples=calc.lines.flatMap(l=>l.slice(firstVisible,lastVisible+1).filter(Number.isFinite));
   const fallbackSamples=calc.lines.flatMap(l=>l.filter(Number.isFinite));
   const samples=visibleSamples.length?visibleSamples:fallbackSamples;
@@ -101,13 +85,18 @@ export function OscillatorPanels({candles,active,onRemove,visibleLogicalRange,ch
   if(max<=min){const margin=Math.max(Math.abs(max)*0.05,1e-8);min-=margin;max+=margin;}
   const span=max-min;
   const y=(v:number)=>pad+(max-v)/span*(height-2*pad);
-  // Price axis occupies the right edge of the main chart, not the oscillator.
-  // Match the chart's actual plot width, rather than stretching over its price axis.
-  const plotFraction=chartPlotWidth&&panelWidth>0
-    ? Math.min(1,Math.max(0.1,chartPlotWidth/panelWidth)):1;
-  const x=(i:number)=>((i-range.from)/(range.to-range.from))*width*plotFraction;
-  const line=(values:number[])=>values.map((v,i)=>Number.isFinite(v)?`${i===0||!Number.isFinite(values[i-1])?'M':'L'}${x(i).toFixed(2)},${y(v).toFixed(2)}`:'').join(' ');
-  const valid=calc.lines[0].filter(Number.isFinite),last=valid[valid.length-1];
+  const x=(i:number)=>snapshot?.x[i] ?? NaN;
+  const line=(values:number[])=>{
+    let path="", started=false;
+    for(let i=firstVisible;i<=lastVisible;i++) {
+      const v=values[i], px=x(i);
+      if(!Number.isFinite(v)||!Number.isFinite(px)){started=false;continue;}
+      path+=`${started?'L':'M'}${px.toFixed(2)},${y(v).toFixed(2)} `;started=true;
+    }
+    return path;
+  };
+  const hoverIndex=snapshot ? syncCandleIndex(snapshot,crosshairTime??null) : -1;
+  const last=calc.lines[0][hoverIndex>=0?hoverIndex:candles.length-1];
   const hasSignal=["Price Momentum Oscillator","MACD","OsMA","Awesome Oscillator","Accelerator Oscillator"].includes(name);
   const hasLevels=["RSI","Stochastic","CCI","Williams %R","DeMarker","ADX","Aroon"].includes(name);
   return <div key={name} className="overflow-hidden rounded-xl border border-sky-400/25 bg-[#081426]">
@@ -137,8 +126,8 @@ export function OscillatorPanels({candles,active,onRemove,visibleLogicalRange,ch
       <button type="button" className="rounded border border-sky-400/30 px-3 py-1.5 text-xs text-slate-200" onClick={()=>change(name,defaultsFor(name))}>Reset</button>
       <button type="button" className="rounded bg-sky-600 px-3 py-1.5 text-xs text-white" onClick={()=>setEditing(null)}>Gotowe</button>
     </div>}
-    {candles.length<35?<p className="p-4 text-xs text-slate-400">Oczekiwanie na historię świec (minimum 35)...</p>:<svg onMouseMove={e=>{const rect=e.currentTarget.getBoundingClientRect();const ratio=(e.clientX-rect.left)/(rect.width*plotFraction);const idx=Math.round(range.from+ratio*(range.to-range.from));const t=(candles[idx] as any)?.time;if(t!=null)onCrosshairTimeChange?.(Number(t));}} onMouseLeave={()=>onCrosshairTimeChange?.(null)} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block h-[148px] w-full" role="img" aria-label={`Wykres ${name}`}>
-      <defs><clipPath id={`fx-osc-clip-${OSCILLATORS.indexOf(name)}`}><rect x="0" y="0" width={width} height={height}/></clipPath></defs>
+    {!snapshot||!candles.length||plotWidth<=0?<p className="p-4 text-xs text-slate-400">Oczekiwanie na dane wykresu...</p>:<svg onMouseMove={e=>{const rect=e.currentTarget.getBoundingClientRect();const px=(e.clientX-rect.left)*width/Math.max(1,rect.width);onCrosshairTimeChange?.(syncTimeAtX(snapshot,px));}} onMouseLeave={()=>onCrosshairTimeChange?.(null)} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block h-[148px] w-full" role="img" aria-label={`Wykres ${name}`}>
+      <defs><clipPath id={`fx-osc-clip-${OSCILLATORS.indexOf(name)}`}><rect x="0" y="0" width={plotWidth} height={height}/></clipPath></defs>
       {[0.25,0.5,0.75].map(v=><line key={v} x1="0" x2={width} y1={height*v} y2={height*v} stroke="#25334a" strokeDasharray="3 5"/>)}
       {config.showLevels!==false&&levels.map((v,i)=>{
         const levelY=y(v);
@@ -151,9 +140,9 @@ export function OscillatorPanels({candles,active,onRemove,visibleLogicalRange,ch
         </g>;
       })}
       <g clipPath={`url(#fx-osc-clip-${OSCILLATORS.indexOf(name)})`}>
-      {calc.lines.map((series,i)=>i===calc.histogram?series.map((v,j)=>Number.isFinite(v)?<line key={j} x1={x(j)} x2={x(j)} y1={y(0)} y2={y(v)} stroke={v>=0?'#34d399':'#fb7185'} strokeWidth={config.histogramWidth||2}/>:null):name==="Price Momentum Oscillator"&&i===0?series.map((v,j)=>j>0&&j>=firstVisible&&j<=lastVisible&&Number.isFinite(v)&&Number.isFinite(series[j-1])?<line key={j} x1={x(j-1)} y1={y(series[j-1])} x2={x(j)} y2={y(v)} stroke={v>=series[j-1]?config.color||calc.colors[0]:config.fallingColor||"#f97316"} strokeWidth={config.lineWidth||2} vectorEffect="non-scaling-stroke"/>:null):<path key={i} strokeDasharray={name==="Price Momentum Oscillator"&&i===1?"4 4":undefined} d={line(series)} fill="none" stroke={i===0&&config.color?config.color:i===1&&config.signalColor?config.signalColor:calc.colors[i]} strokeWidth={i===1?config.signalWidth||2:config.lineWidth||2} vectorEffect="non-scaling-stroke"/>)}
+      {calc.lines.map((series,i)=>i===calc.histogram?series.map((v,j)=>j>=firstVisible&&j<=lastVisible&&Number.isFinite(v)&&Number.isFinite(x(j))?<line key={j} x1={x(j)} x2={x(j)} y1={y(0)} y2={y(v)} stroke={v>=0?'#34d399':'#fb7185'} strokeWidth={config.histogramWidth||2}/>:null):name==="Price Momentum Oscillator"&&i===0?series.map((v,j)=>j>0&&j>=firstVisible&&j<=lastVisible&&Number.isFinite(v)&&Number.isFinite(series[j-1])&&Number.isFinite(x(j))&&Number.isFinite(x(j-1))?<line key={j} x1={x(j-1)} y1={y(series[j-1])} x2={x(j)} y2={y(v)} stroke={v>=series[j-1]?config.color||calc.colors[0]:config.fallingColor||"#f97316"} strokeWidth={config.lineWidth||2} vectorEffect="non-scaling-stroke"/>:null):<path key={i} strokeDasharray={name==="Price Momentum Oscillator"&&i===1?"4 4":undefined} d={line(series)} fill="none" stroke={i===0&&config.color?config.color:i===1&&config.signalColor?config.signalColor:calc.colors[i]} strokeWidth={i===1?config.signalWidth||2:config.lineWidth||2} vectorEffect="non-scaling-stroke"/>)}
       </g>
-      {crosshairTime!=null&&(()=>{const idx=candles.findIndex(c=>Number((c as any).time)===crosshairTime);if(idx<0)return null;const cx=x(idx);return cx>=0&&cx<=width?<line x1={cx} x2={cx} y1={0} y2={height} stroke="#94a3b8" strokeDasharray="4 3" strokeWidth="1" vectorEffect="non-scaling-stroke" pointerEvents="none"/>:null;})()}
+      {crosshairTime!=null&&(()=>{const idx=hoverIndex;if(idx<0)return null;const cx=x(idx);return cx>=0&&cx<plotWidth?<line x1={cx} x2={cx} y1={0} y2={height} stroke="#94a3b8" strokeDasharray="4 3" strokeWidth="1" vectorEffect="non-scaling-stroke" pointerEvents="none"/>:null;})()}
     </svg>}
   </div>;
  })}
