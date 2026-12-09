@@ -12,8 +12,21 @@ export function createSqlHealthAudit(){
   try{
    await client.connect();await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
    await client.query("SET LOCAL statement_timeout = '8s'");await client.query("SET LOCAL lock_timeout = '1s'");
-   const r=await client.query('SELECT symbol, interval, bucket FROM public."MarketCandle" WHERE symbol = ANY($1::text[]) AND interval = ANY($2::text[]) AND bucket >= $3 AND bucket < $4',[SYMBOLS,FRAMES.map(f=>f[0]),new Date(from),new Date(now)]);for(const row of r.rows)rows.push(row);
+   // V5.8.6: bounded, sequential reads on the same consistent snapshot.
+   const started=performance.now();
+   const checkBudget=()=>{if(performance.now()-started>=60000)throw Object.assign(new Error('Audit read budget exceeded'),{code:'AUDIT_READ_BUDGET'});};
+   const intervals=FRAMES.map(f=>f[0]);
+   for(const symbol of SYMBOLS){
+    checkBudget();
+    const r=await client.query('SELECT symbol, interval, bucket FROM public."MarketCandle" WHERE symbol = $1 AND interval = ANY($2::text[]) AND bucket >= $3 AND bucket < $4',[symbol,intervals,new Date(from),new Date(now)]);
+    checkBudget();
+    for(const row of r.rows)rows.push(row);
+   }
+   // Only a fully successful read can reach the verifier and the audit cache.
    await client.query('ROLLBACK');
+  }catch(error){
+   try{await client.query('ROLLBACK');}catch{/* Connection may already be closed. */}
+   throw error;
   }finally{await client.end();}
   const by=new Map<string,Set<number>>();for(const row of rows){const key=row.symbol+':'+row.interval;let set=by.get(key);if(!set){set=new Set();by.set(key,set);}set.add(new Date(row.bucket).getTime());}
   const totals:Record<string,number>={};const symbols=[]; const results=[];
