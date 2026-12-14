@@ -3559,7 +3559,7 @@ kineticScroll: {
 
         // Ruch w dół = większy zakres cen.
         // Ruch w górę = mniejszy zakres cen.
-        const factor = Math.exp(-dy * 0.008);
+        const factor = Math.exp(dy * 0.008);
         const span = initialSpan * factor;
 
         const minValue = center - span / 2;
