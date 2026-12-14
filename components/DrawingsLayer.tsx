@@ -2163,6 +2163,7 @@ if (o.type === "FIBO") {
       : "crosshair",
   }}
   onWheel={(e) => {
+    if (activeDrawTool !== "SELECT") return;
     e.stopPropagation();
     e.preventDefault();
 
@@ -2192,32 +2193,17 @@ if (o.type === "FIBO") {
       const span =
         range.to - range.from;
 
-      const factor =
-        e.deltaY > 0
-          ? 1.12
-          : 0.88;
-
-      const nextSpan =
-        Math.max(
-          8,
-          Math.min(
-            5000,
-            span * factor
-          )
-        );
-
-      const anchor =
-        range.from +
-        span * ratio;
-
-      scale.setVisibleLogicalRange({
-        from:
-          anchor -
-          nextSpan * ratio,
-        to:
-          anchor +
-          nextSpan * (1 - ratio),
-      });
+      onManualPanStart?.();
+      if (e.ctrlKey) {
+        const factor = e.deltaY > 0 ? 1.12 : 0.88;
+        const nextSpan = Math.max(8, Math.min(5000, span * factor));
+        const anchor = range.from + span * ratio;
+        scale.setVisibleLogicalRange({ from: anchor - nextSpan * ratio, to: anchor + nextSpan * (1 - ratio) });
+      } else {
+        const delta = e.deltaY || e.deltaX;
+        const shift = Math.sign(delta) * Math.max(1, Math.min(span * 0.25, Math.abs(delta) * span / 1000));
+        scale.setVisibleLogicalRange({ from: range.from + shift, to: range.to + shift });
+      }
       // Lightweight Charts applies the new logical range asynchronously.
       // Redraw the market-coordinate overlay for a few frames so ENTRY/SL/TP
       // and drawings stay locked to their TIME + PRICE while wheel-zooming.

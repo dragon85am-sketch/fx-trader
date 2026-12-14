@@ -1503,10 +1503,10 @@ externalCrosshairTime,
           : Math.min(120, Math.max(40, data.length));
 
       const lastIndex = Math.max(0, data.length - 1);
-      const to = lastIndex + rightOffset;
+      const to = lastIndex + (rightPadOn ? Math.max(2, Math.round(span * 0.15)) : 0);
       ts.setVisibleLogicalRange?.({ from: to - span, to });
     } catch {}
-  }, [rightOffset]);
+  }, [rightPadOn]);
 
   const patternLabels = React.useMemo(() => {
     if (!patternsEnabled) return [] as Array<{
@@ -2567,11 +2567,11 @@ handleScroll: {
   pressedMouseMove: false, // Drawing canvas exclusively owns plot dragging
   horzTouchDrag: true,
   vertTouchDrag: false,
-  mouseWheel: true,
+  mouseWheel: false,
 },
 
 handleScale: {
-  mouseWheel: true,
+  mouseWheel: false,
   pinch: true,
   axisPressedMouseMove: {
     time: true,
@@ -2685,7 +2685,7 @@ kineticScroll: {
     chart.timeScale().subscribeSizeChange(publishOscillatorSnapshot);
 
     const ro = new ResizeObserver(() => {
-      chart.applyOptions({ width: el.clientWidth || 800, height });
+      chart.applyOptions({ width: el.clientWidth || 800 });
       scheduleOverlayRefresh();
       requestAnimationFrame(onRangeChange);
     });
@@ -2745,7 +2745,13 @@ kineticScroll: {
         crossedIdx: null,
       });
     };
-  }, [clearTradeLineSeries, height, rightOffset, invalidateOscillatorData, publishOscillatorSnapshot]);
+  }, [clearTradeLineSeries, invalidateOscillatorData, publishOscillatorSnapshot]);
+
+  React.useEffect(() => {
+    chartRef.current?.applyOptions({ height, timeScale: { rightOffset } });
+    scheduleOverlayRefresh();
+    publishOscillatorSnapshot();
+  }, [height, rightOffset, scheduleOverlayRefresh, publishOscillatorSnapshot]);
 
   React.useEffect(() => {
     const chart = chartRef.current;
@@ -2849,13 +2855,6 @@ kineticScroll: {
     // Snapshot the visible MARKET-TIME window before setData(). Lightweight Charts
     // may otherwise recalculate logical indexes (especially for Renko) and the
     // drawing overlay appears to jump.
-    let viewportBeforeModeChange: any = null;
-    if (modeChanged) {
-      try {
-        viewportBeforeModeChange = ts.getVisibleRange?.() ?? null;
-      } catch {}
-    }
-
     candleSeries.setData(chartData);
     invalidateOscillatorData();
     presentationModeRef.current = modeNow;
@@ -2867,15 +2866,6 @@ kineticScroll: {
       restoreLogicalViewport(hardLockedViewport);
     }
 
-    if (modeChanged && viewportBeforeModeChange && !hardLockedViewport) {
-      requestAnimationFrame(() => {
-        try {
-          ts.setVisibleRange?.(viewportBeforeModeChange);
-          scheduleOverlayRefresh();
-        } catch {}
-      });
-    }
-
     lastBarTimeRef.current = safeForChart.length
       ? (safeForChart[safeForChart.length - 1].time as UTCTimestamp)
       : null;
@@ -2884,8 +2874,12 @@ kineticScroll: {
     const isNewSeries = seriesKeyRef.current !== keyNow;
     seriesKeyRef.current = keyNow;
 
-    if (isNewSeries) {
-      // Open a new symbol/TF at the LIVE edge instead of fitting the whole history.
+    if (isNewSeries || modeChanged) {
+      manualPanRef.current = false;
+      setDetached(false);
+      setFollowOnTick(true);
+      v6ManualPriceRangeRef.current = null;
+      chart.priceScale("right").applyOptions({ autoScale: true });
       followLatestBar(Math.min(120, Math.max(40, safeForChart.length)));
     } else if (!modeChanged && followOnTick && !detached && !manualPanRef.current) {
       // A presentation switch restores the previous viewport above. Do not

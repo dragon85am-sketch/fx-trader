@@ -10,7 +10,7 @@ const avg = (a:number[]) => a.reduce((s,v)=>s+v,0)/a.length;
 const ema = (a:number[],n:number) => {const out:number[]=[]; const k=2/(n+1); a.forEach((v,i)=>out.push(i?out[i-1]+k*(v-out[i-1]):v));return out;};
 const rolling=(a:number[],n:number,fn:(x:number[])=>number)=>a.map((_,i)=>i+1<n?NaN:fn(a.slice(i+1-n,i+1)));
 const divide=(a:number,b:number)=>b===0?0:a/b;
-export type OscillatorSettings = { fallingColor?:string; period:number; fast:number; slow:number; signal:number; smooth:number; lower:number; upper:number; color:string; lineWidth:number; signalWidth:number; histogramWidth:number; signalColor:string; levelWidth:number; levelStyle:"solid"|"dashed"|"dotted"; levelColor:string; showLevels:boolean };
+export type OscillatorSettings = { panelHeight?:number; fallingColor?:string; period:number; fast:number; slow:number; signal:number; smooth:number; lower:number; upper:number; color:string; lineWidth:number; signalWidth:number; histogramWidth:number; signalColor:string; levelWidth:number; levelStyle:"solid"|"dashed"|"dotted"; levelColor:string; showLevels:boolean };
 export const defaultOscillatorSettings: OscillatorSettings = {period:14,fast:12,slow:26,signal:9,smooth:3,lower:30,upper:70,color:"",lineWidth:2,signalWidth:2,histogramWidth:2,signalColor:"",levelWidth:1,levelStyle:"dashed",levelColor:"#64748b",showLevels:true};
 export const defaultsFor = (name:OscillatorName):OscillatorSettings => ({...defaultOscillatorSettings,...(name==="Awesome Oscillator"?{fast:5,slow:34}:name==="Price Momentum Oscillator"?{fast:35,slow:20,signal:10,fallingColor:"#f97316"}:{})});
 const clampPeriod=(n:number)=>Math.max(1,Math.min(300,Math.round(Number(n)||14)));
@@ -87,7 +87,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
  if(!active.length)return null;
  return <div ref={panelsRef} data-oscillator-sync="v2" className="mt-2 w-full min-w-0 space-y-2" aria-label="Panele oscylatorów">
  {data.map(({name,calc,config})=>{
-  const width=Math.max(1,projection?.width ?? snapshot?.chartWidth ?? 900),height=160,pad=8;
+  const width=Math.max(1,projection?.width ?? snapshot?.chartWidth ?? 900),height=Math.max(120,Math.min(400,Number(config.panelHeight)||200)),pad=8;
   const [plotLeft,plotRight]=projection&&snapshot?syncClipBounds(projection,snapshot):[0,0];
   // Draw only within the main chart plot, not inside its price-axis margin.
   const plotWidth=Math.max(0,plotRight-plotLeft);
@@ -153,7 +153,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
       <button type="button" className="rounded border border-sky-400/30 px-3 py-1.5 text-xs text-slate-200" onClick={()=>change(name,defaultsFor(name))}>Reset</button>
       <button type="button" className="rounded bg-sky-600 px-3 py-1.5 text-xs text-white" onClick={()=>setEditing(null)}>Gotowe</button>
     </div>}
-    {!snapshot||!candles.length||snapshot.plotWidth<=0?<p className="p-4 text-xs text-slate-400">Oczekiwanie na dane wykresu...</p>:<svg data-oscillator-plot="true" onMouseMove={e=>{const rect=e.currentTarget.getBoundingClientRect();const px=(e.clientX-rect.left)*width/Math.max(1,rect.width);onCrosshairTimeChange?.(projection?syncTimeAtX(snapshot,syncUnprojectX(projection,px)):null);}} onMouseLeave={()=>onCrosshairTimeChange?.(null)} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block h-[148px] w-full" role="img" aria-label={`Wykres ${name}`}>
+    {!snapshot||!candles.length||snapshot.plotWidth<=0?<p className="p-4 text-xs text-slate-400">Oczekiwanie na dane wykresu...</p>:<svg data-oscillator-plot="true" onMouseMove={e=>{const rect=e.currentTarget.getBoundingClientRect();const px=(e.clientX-rect.left)*width/Math.max(1,rect.width);onCrosshairTimeChange?.(projection?syncTimeAtX(snapshot,syncUnprojectX(projection,px)):null);}} onMouseLeave={()=>onCrosshairTimeChange?.(null)} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block w-full" style={{height}} role="img" aria-label={`Wykres ${name}`}>
       <defs><clipPath id={`fx-osc-clip-${OSCILLATORS.indexOf(name)}`}><rect x={plotLeft} y="0" width={plotWidth} height={height}/></clipPath></defs>
       {[0.25,0.5,0.75].map(v=><line key={v} x1="0" x2={width} y1={height*v} y2={height*v} stroke="#25334a" strokeDasharray="3 5"/>)}
       {config.showLevels!==false&&levels.map((v,i)=>{
@@ -171,6 +171,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
       </g>
       {crosshairTime!=null&&(()=>{const idx=hoverIndex;if(idx<0)return null;const cx=x(idx);return cx>=plotLeft&&cx<plotRight?<line x1={cx} x2={cx} y1={0} y2={height} stroke="#94a3b8" strokeDasharray="4 3" strokeWidth="1" vectorEffect="non-scaling-stroke" pointerEvents="none"/>:null;})()}
     </svg>}
+    <div className="flex justify-center border-t border-sky-400/10 cursor-ns-resize touch-none select-none" role="separator" aria-label={`Wysokość ${name}`} onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startY=String(e.clientY);e.currentTarget.dataset.startHeight=String(height);}} onPointerMove={e=>{if(!e.currentTarget.hasPointerCapture(e.pointerId))return;change(name,{panelHeight:Math.max(120,Math.min(400,Number(e.currentTarget.dataset.startHeight)+e.clientY-Number(e.currentTarget.dataset.startY)))});}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}}>━━━━</div>
   </div>;
  })}
  </div>;

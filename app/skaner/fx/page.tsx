@@ -2788,9 +2788,11 @@ export default function MarketScannerPage() {
   }, []);
 
   const [panelH, setPanelH] = React.useState<number>(780);
-  const [chartHeight, setChartHeight] = React.useState<number>(780);
+  const [chartHeight, setChartHeight] = React.useState<number>(850);
 
   const candlesCache = React.useRef<Map<string, Candle[]>>(new Map());
+  const sortedHistoryRef = React.useRef<{ source: Candle[]; sorted: Candle[] } | null>(null);
+  const emptyHistoryRef = React.useRef<Candle[]>([]);
 
   // Cache must be isolated per symbol AND timeframe.
   // Otherwise e.g. GBPAUD M1 and GBPAUD M5 overwrite the same cache entry.
@@ -3093,7 +3095,7 @@ React.useEffect(() => {
   // aktualizuje fullscreen/orientation w różnej kolejności.
   const fullscreenChartHeight = Math.max(
     220,
-    viewportH - 225 - (activeOscillators.length > 0 ? Math.min(330, Math.max(155, Math.round(viewportH * 0.28))) : 0)
+    viewportH - 225
   );
 
   React.useEffect(() => {
@@ -3187,7 +3189,7 @@ React.useEffect(() => {
       const h = Math.max(620, window.innerHeight - HEADER_OFFSET - BOTTOM_PAD);
       setPanelH(h);
       setChartHeight(
-        Math.max(560, Math.min(780, window.innerHeight - 360))
+        Math.max(850, window.innerHeight - 180)
       );
     };
 
@@ -3969,14 +3971,15 @@ if (closedNow.length) {
   // rows/tf changes already re-render this component, so the chart now receives
   // the freshly fetched OHLC for M1/M5/M15/M30/H1/H4/D1.
   void chartHistoryVersion;
-  const cachedSelectedCandles = candlesCache.current.get(candleCacheKey(selected.symbol, tf)) ?? [];
+  const cachedSelectedCandles = candlesCache.current.get(candleCacheKey(selected.symbol, tf)) ?? emptyHistoryRef.current;
   // Preserve all genuine historical candles across gaps. The chart library
   // represents missing timestamps as gaps; never synthesize OHLC bars.
   // Previously this code discarded everything before the last >3-bucket gap,
   // making M1 history disappear even while PostgreSQL still returned it.
-  const selectedCandles = [...cachedSelectedCandles]
-    .filter((c) => Number.isFinite(Number(c.time)))
-    .sort((a, b) => Number(a.time) - Number(b.time));
+  if (sortedHistoryRef.current?.source !== cachedSelectedCandles) {
+    sortedHistoryRef.current = { source: cachedSelectedCandles, sorted: [...cachedSelectedCandles].filter(c => Number.isFinite(Number(c.time))).sort((a,b) => Number(a.time)-Number(b.time)) };
+  }
+  const selectedCandles = sortedHistoryRef.current!.sorted;
 
   // RENKO ma własne źródło danych niezależne od głównego interwału wykresu.
   // CURRENT/AUTO = aktualny TF, dzięki czemu Renko zachowuje ten sam czas i live tick co wykres.
