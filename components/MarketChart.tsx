@@ -3559,7 +3559,7 @@ kineticScroll: {
 
         // Ruch w dół = większy zakres cen.
         // Ruch w górę = mniejszy zakres cen.
-        const factor = Math.exp(dy * 0.008);
+        const factor = Math.exp(-dy * 0.008);
         const span = initialSpan * factor;
 
         const minValue = center - span / 2;
@@ -3669,7 +3669,7 @@ kineticScroll: {
         const initialSpan = Math.max(2, state.to - state.from);
 
         // W prawo = rozszerz oś czasu, w lewo = zawęź.
-        const factor = Math.exp(dx * 0.006);
+        const factor = Math.exp(-dx * 0.006);
         const span = Math.max(2, initialSpan * factor);
 
         const ts: any = chart.timeScale();
