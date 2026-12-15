@@ -2102,7 +2102,7 @@ externalCrosshairTime,
         ? normalizeCandles(renkoCandles)
         : normalizeCandles(candles ?? []);
 
-    if (!source.length) return 0;
+    if (source.length < 15) return 0;
 
     const manual = Number(renkoBoxSize);
     if (Number.isFinite(manual) && manual > 0) {
@@ -2781,8 +2781,10 @@ kineticScroll: {
         ? snapshotLogicalViewport()
         : null;
 
-    if (!safeRaw.length) {
+    if (!safeRaw.length || (renko && currentRenkoBox <= 0)) {
       candleSeries.setData([]);
+      drawingTimelineSeriesRef.current?.setData([]);
+      setTradeZoneCanvasSpec(null);
       invalidateOscillatorData();
       setZoneRects([]);
       setOverlayLines([]);
@@ -2897,6 +2899,7 @@ kineticScroll: {
     if (frozenAnchorKeyRef.current !== anchorKey) {
       frozenAnchorKeyRef.current = anchorKey;
       frozenAnchorTimeRef.current = null;
+      zoneAnchorTimeRef.current = null;
       setFreezeDebug({
         frozen: false,
         entry: activeLevels?.entry ?? null,
@@ -2955,14 +2958,14 @@ kineticScroll: {
       const SIGNAL_TO_ZONE_GAP_PX = 12;
       const ZONE_WIDTH_PX = 220;
 
-      let zoneAnchorTime = anchorTime;
+      let zoneAnchorTime = zoneAnchorTimeRef.current ?? anchorTime;
 
-      if (showTradeLines && levels && highlightTime != null) {
+      if (zoneAnchorTimeRef.current == null && showTradeLines && levels && highlightTime != null) {
         const signalIdx = findNearestIndexByTime(safeForChart, highlightTime);
         if (signalIdx >= 0) {
           zoneAnchorTime = safeForChart[signalIdx].time as UTCTimestamp;
         }
-      } else if (patternTradeSignalTime != null) {
+      } else if (zoneAnchorTimeRef.current == null && patternTradeSignalTime != null) {
         const signalIdx = findNearestIndexByTime(safeForChart, patternTradeSignalTime);
         if (signalIdx >= 0) {
           zoneAnchorTime = safeForChart[signalIdx].time as UTCTimestamp;
@@ -3175,7 +3178,7 @@ kineticScroll: {
   ]);
 
   React.useEffect(() => {
-    if (!liveCandle) return;
+    if (!liveCandle || (renko && currentRenkoBox <= 0)) return;
 
     const chart = chartRef.current;
     const candleSeries = candleSeriesRef.current;
@@ -3568,18 +3571,10 @@ kineticScroll: {
         // Lightweight Charts nie udostępnia publicznego setVisibleRange()
         // dla priceScale. Dlatego wymuszamy zakres przez autoscaleInfoProvider
         // na głównej serii świec.
-        candleSeries.applyOptions({
-          autoscaleInfoProvider: (() => ({
-            priceRange: {
-              minValue,
-              maxValue,
-            },
-            margins: {
-              above: 0,
-              below: 0,
-            },
-          })) as any,
-        } as any);
+        v6ManualPriceRangeRef.current = { min: minValue, max: maxValue };
+        for (const series of v6PriceSeries()) {
+          series.applyOptions({ autoscaleInfoProvider: v6PriceRangeProvider as any } as any);
+        }
 
         chart.priceScale("right").applyOptions({
           autoScale: true,
@@ -4557,6 +4552,22 @@ kineticScroll: {
               onDrawToolChange={onDrawToolChange}
               symbol={symbol}
               timeframe={tf ?? "default"}
+              getDisplayCandles={() => displayCacheRef.current}
+              onVerticalScroll={(delta) => {
+                const chart = chartRef.current;
+                const series = candleSeriesRef.current;
+                if (!chart || !series || !containerRef.current) return;
+                const h = Math.max(1, containerRef.current.clientHeight - 30);
+                const top = series.coordinateToPrice(0);
+                const bottom = series.coordinateToPrice(h);
+                if (top == null || bottom == null || top <= bottom) return;
+                const range = v6ManualPriceRangeRef.current ?? {min: bottom, max: top};
+                const shift = -Math.max(-120, Math.min(120, delta)) / h * (top - bottom);
+                v6ManualPriceRangeRef.current = {min: range.min + shift, max: range.max + shift};
+                for (const item of v6PriceSeries()) item.applyOptions({autoscaleInfoProvider: v6PriceRangeProvider as any} as any);
+                chart.priceScale("right").applyOptions({autoScale: true});
+                scheduleOverlayRefresh();
+              }}
               tradeZoneSpec={tradeZoneCanvasSpec}
               onManualPanStart={() => {
                 manualPanRef.current = true;

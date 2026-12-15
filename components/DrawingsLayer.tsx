@@ -129,6 +129,8 @@ export default function DrawingsLayer({
   chartRef,
   candleSeriesRef,
   getCandles,
+  getDisplayCandles,
+  onVerticalScroll,
   activeDrawTool,
   onDrawToolChange,
   symbol,
@@ -140,6 +142,8 @@ export default function DrawingsLayer({
   chartRef: React.RefObject<IChartApi | null>;
   candleSeriesRef: React.RefObject<ISeriesApi<"Candlestick"> | null>;
   getCandles: () => CandlestickData[];
+  getDisplayCandles?: () => CandlestickData[];
+  onVerticalScroll?: (delta: number) => void;
   activeDrawTool: DrawTool;
   onDrawToolChange?: (t: DrawTool) => void;
   symbol: string;
@@ -444,7 +448,7 @@ React.useEffect(() => {
       const exact = ts.timeToCoordinate(time as any);
       if (exact != null && Number.isFinite(Number(exact))) return Number(exact);
 
-      const candles = candlesCacheRef.current;
+      const candles = getDisplayCandles?.() ?? candlesCacheRef.current;
       if (!candles.length) return null;
       const target = Number(time);
       const lastIndex = candles.length - 1;
@@ -483,7 +487,7 @@ React.useEffect(() => {
         : Math.max(1, canvas.clientWidth);
       return ((logical - Number(range.from)) / (Number(range.to) - Number(range.from))) * paneWidth;
     },
-    [chartRef, candleStepSeconds]
+    [chartRef, candleStepSeconds, getDisplayCandles]
   );
 
   const dataToPoint = React.useCallback(
@@ -938,6 +942,7 @@ if (o.type === "FIBO") {
     [chartRef, candleSeriesRef, dataToPoint, marketTimeToX, fiboLevels]
   );
 
+  const zoneBandCache = React.useRef(new Map<string, number>());
   const drawTradeZones = React.useCallback((ctx: CanvasRenderingContext2D) => {
     const spec = tradeZoneSpec;
     const chart = chartRef.current;
@@ -1001,10 +1006,13 @@ if (o.type === "FIBO") {
       ? trValues.slice(-14).reduce((a, b) => a + b, 0) / Math.min(14, trValues.length)
       : 0;
     const volatility = Math.max(atr14, averageRange * 0.75);
-    const halfBand = Math.max(
+    const computedHalfBand = Math.max(
       risk * 0.025,
       Math.min(risk * 0.30, volatility * 0.40)
     );
+    const bandKey = `${symbol}|${levels.entry}|${levels.sl}|${tps.join(",")}`;
+    if (!zoneBandCache.current.has(bandKey)) zoneBandCache.current.set(bandKey, computedHalfBand);
+    const halfBand = zoneBandCache.current.get(bandKey) ?? computedHalfBand;
     const zoneCenters: Array<{ kind: "ENTRY" | "SL" | "TP1" | "TP2" | "TP3"; price: number }> = [
       { kind: "ENTRY", price: levels.entry },
       { kind: "SL", price: levels.sl },
@@ -1066,7 +1074,7 @@ if (o.type === "FIBO") {
       ctx.fillStyle="#f8fafc"; ctx.fillText(txt,x+w+17,y+.5);
     }
     ctx.restore();
-  }, [tradeZoneSpec, chartRef, candleSeriesRef, marketTimeToX]);
+  }, [tradeZoneSpec, chartRef, candleSeriesRef, marketTimeToX, symbol]);
 
   const draw = React.useCallback(() => {
     const canvas = canvasRef.current;
@@ -2201,8 +2209,7 @@ if (o.type === "FIBO") {
         scale.setVisibleLogicalRange({ from: anchor - nextSpan * ratio, to: anchor + nextSpan * (1 - ratio) });
       } else {
         const delta = e.deltaY || e.deltaX;
-        const shift = Math.sign(delta) * Math.max(1, Math.min(span * 0.25, Math.abs(delta) * span / 1000));
-        scale.setVisibleLogicalRange({ from: range.from + shift, to: range.to + shift });
+        onVerticalScroll?.(delta);
       }
       // Lightweight Charts applies the new logical range asynchronously.
       // Redraw the market-coordinate overlay for a few frames so ENTRY/SL/TP

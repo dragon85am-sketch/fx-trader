@@ -2643,7 +2643,7 @@ export default function MarketScannerPage() {
   const [renkoDraftBoxSize, setRenkoDraftBoxSize] = React.useState<number>(0);
   const [renkoSource, setRenkoSource] = React.useState<RenkoSource>("CURRENT");
   const [renkoDraftSource, setRenkoDraftSource] = React.useState<RenkoSource>("M1");
-  const [renkoCandles, setRenkoCandles] = React.useState<Candle[]>([]);
+  const [renkoHistory, setRenkoHistory] = React.useState<{key: string; candles: Candle[]}>({key: "", candles: []});
   const [renkoLoading, setRenkoLoading] = React.useState(false);
   const [supertrendEnabled, setSupertrendEnabled] = React.useState(false);
   const [patternsEnabled, setPatternsEnabled] = React.useState(false);
@@ -2788,7 +2788,7 @@ export default function MarketScannerPage() {
   }, []);
 
   const [panelH, setPanelH] = React.useState<number>(780);
-  const [chartHeight, setChartHeight] = React.useState<number>(850);
+  const [chartHeight, setChartHeight] = React.useState<number>(750);
 
   const candlesCache = React.useRef<Map<string, Candle[]>>(new Map());
   const sortedHistoryRef = React.useRef<{ source: Candle[]; sorted: Candle[] } | null>(null);
@@ -3189,7 +3189,7 @@ React.useEffect(() => {
       const h = Math.max(620, window.innerHeight - HEADER_OFFSET - BOTTOM_PAD);
       setPanelH(h);
       setChartHeight(
-        Math.max(850, window.innerHeight - 180)
+        Math.max(750, window.innerHeight - 280)
       );
     };
 
@@ -3859,10 +3859,13 @@ if (closedNow.length) {
 
   // Live candle from the same-origin health proxy. The collector currently exposes
   // latestTicks in /health, while the old per-symbol SSE URL returns 404/CORS.
-  const [liveCandle, setLiveCandle] = React.useState<Candle | null>(null);
+  const [liveState, setLiveState] = React.useState<{key: string; candle: Candle | null}>({key: "", candle: null});
+  const liveKey = `${selected?.symbol?.toUpperCase()}|${tf}`;
+  const liveCandle = liveState.key === liveKey ? liveState.candle : null;
 
   React.useEffect(() => {
-    setLiveCandle(null);
+    setLiveState({key: liveKey, candle: null});
+    const setLiveCandle = (update: (prev: Candle | null) => Candle | null) => setLiveState(prev => ({key: liveKey, candle: update(prev.key === liveKey ? prev.candle : null)}));
 
     const symbol = selected?.symbol?.toUpperCase();
     if (!symbol) return;
@@ -3988,7 +3991,7 @@ if (closedNow.length) {
 
     async function refreshRenkoCandles() {
       if (!renko) {
-        if (alive) setRenkoCandles([]);
+        if (alive) setRenkoHistory({key: "", candles: []});
         return;
       }
 
@@ -4002,7 +4005,7 @@ if (closedNow.length) {
       // Jeżeli Renko ma korzystać dokładnie z aktualnego TF,
       // nie robimy drugiego requestu.
       if (renkoTf === tf) {
-        if (alive) setRenkoCandles(selectedCandles);
+        if (alive) setRenkoLoading(false);
         return;
       }
 
@@ -4010,10 +4013,10 @@ if (closedNow.length) {
         setRenkoLoading(true);
         const result = await fetchAutoCandles(selected.symbol, renkoTf, source);
         if (!alive) return;
-        setRenkoCandles(result.candles ?? []);
+        setRenkoHistory({key: `${selected.symbol}|${renkoTf}|${source}`, candles: result.candles ?? []});
       } catch (error) {
         console.error("RENKO SOURCE ERROR:", error);
-        if (alive) setRenkoCandles([]);
+        if (alive) setRenkoHistory({key: "", candles: []});
       } finally {
         if (alive) setRenkoLoading(false);
       }
@@ -4048,8 +4051,8 @@ if (closedNow.length) {
     const renkoTf: Timeframe =
       renkoSource === "M5" ? "M5" : renkoSource === "M1" ? "M1" : tf;
 
-    const base = renkoTf === tf ? selectedCandles : renkoCandles;
-    if (renkoTf !== tf || !liveCandle) return base;
+    const base = renkoTf === tf ? selectedCandles : renkoHistory.key === `${selected.symbol}|${renkoTf}|${source}` ? renkoHistory.candles : [];
+    if (renkoTf !== tf || !liveCandle || !base.length) return base;
 
     const next = [...base];
     const last = next[next.length - 1];
@@ -4061,7 +4064,7 @@ if (closedNow.length) {
     }
 
     return next;
-  }, [renkoSource, tf, selectedCandles, renkoCandles, liveCandle]);
+  }, [renkoSource, tf, selectedCandles, renkoHistory, liveCandle, selected.symbol, source]);
 
   const previewMatchesChart = !!previewTrade && previewTrade.instrument.toUpperCase() === selected?.symbol?.toUpperCase() && (!previewTrade.tf || previewTrade.tf.toUpperCase() === tf);
   const previewRisk = previewTrade ? Math.abs(previewTrade.entry - previewTrade.sl) : 0;
