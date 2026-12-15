@@ -5479,7 +5479,7 @@ if (closedNow.length) {
       key={tool}
       type="button"
       title={title}
-      onClick={() => setActiveDrawTool(tool)}
+      onClick={() => setActiveDrawTool(current => current === tool ? "SELECT" : tool)}
       className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg border transition sm:h-9 sm:w-9 xl:h-10 xl:w-10 xl:rounded-xl ${
         activeDrawTool === tool
           ? "border-cyan-300/50 bg-[linear-gradient(135deg,#0ea5e9,#2563eb)] text-white shadow-[0_0_16px_rgba(14,165,233,.18)]"

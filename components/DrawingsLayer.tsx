@@ -130,7 +130,6 @@ export default function DrawingsLayer({
   candleSeriesRef,
   getCandles,
   getDisplayCandles,
-  onVerticalScroll,
   activeDrawTool,
   onDrawToolChange,
   symbol,
@@ -143,7 +142,6 @@ export default function DrawingsLayer({
   candleSeriesRef: React.RefObject<ISeriesApi<"Candlestick"> | null>;
   getCandles: () => CandlestickData[];
   getDisplayCandles?: () => CandlestickData[];
-  onVerticalScroll?: (delta: number) => void;
   activeDrawTool: DrawTool;
   onDrawToolChange?: (t: DrawTool) => void;
   symbol: string;
@@ -362,7 +360,7 @@ React.useEffect(() => {
   }, [chartRef]);
 
   const candleStepSeconds = React.useCallback(() => {
-    const candles = candlesCacheRef.current;
+    const candles = getDisplayCandles?.() ?? candlesCacheRef.current;
     if (candles.length < 2) return 60;
     const diffs: number[] = [];
     const start = Math.max(1, candles.length - 60);
@@ -372,67 +370,54 @@ React.useEffect(() => {
     }
     diffs.sort((a, b) => a - b);
     return diffs.length ? diffs[Math.floor(diffs.length / 2)] : 60;
-  }, []);
+  }, [getDisplayCandles]);
 
   const pointToData = React.useCallback(
     (x: number, y: number): Point | null => {
       const series = candleSeriesRef.current;
-      const candles = candlesCacheRef.current;
+      const candles = getDisplayCandles?.() ?? candlesCacheRef.current;
       if (!series || !candles.length) return null;
 
       const logicalNum = xToLogicalFuture(x);
       const price = series.coordinateToPrice(y);
       if (logicalNum == null || price == null || !Number.isFinite(Number(price))) return null;
 
-      const lastIndex = candles.length - 1;
+      // Use the chart's actual X coordinates, not array indexes: other series
+      // can contribute timestamps to the shared logical scale.
+      const ts = chartRef.current?.timeScale();
+      if (!ts) return null;
+      const at = (i: number) => ts.timeToCoordinate(candles[i].time);
+      const last = candles.length - 1;
+      const firstX = at(0), lastX = at(last);
+      if (firstX == null || lastX == null) return null;
+      const spacing = Math.max(0.001, ts.options().barSpacing);
       let time: number;
-
-      // Keep exact candle timestamps on real bars. In future-space preserve the
-      // fractional logical position instead of snapping/clamping to lastIndex.
-      if (logicalNum >= 0 && logicalNum <= lastIndex) {
-        const lo = Math.max(0, Math.min(Math.floor(logicalNum), lastIndex));
-        const hi = Math.max(0, Math.min(Math.ceil(logicalNum), lastIndex));
-        if (lo === hi) {
-          time = Number(candles[lo].time);
-        } else {
-          const frac = logicalNum - lo;
-          const t0 = Number(candles[lo].time);
-          const t1 = Number(candles[hi].time);
-          time = t0 + (t1 - t0) * frac;
+      if (x < firstX) time = Number(candles[0].time) + (x - firstX) / spacing * candleStepSeconds();
+      else if (x > lastX) time = Number(candles[last].time) + (x - lastX) / spacing * candleStepSeconds();
+      else {
+        let lo = 0, hi = last;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          const mx = at(mid);
+          if (mx == null) return null;
+          if (mx < x) lo = mid + 1; else hi = mid;
         }
-      } else {
-        const step = candleStepSeconds();
-        if (logicalNum > lastIndex) {
-          time = Number(candles[lastIndex].time) + (logicalNum - lastIndex) * step;
-        } else {
-          time = Number(candles[0].time) + logicalNum * step;
-        }
+        const i0 = Math.max(0, lo - 1), i1 = lo;
+        const x0 = at(i0), x1 = at(i1);
+        if (x0 == null || x1 == null) return null;
+        const t0 = Number(candles[i0].time), t1 = Number(candles[i1].time);
+        time = x1 === x0 ? t1 : t0 + (x - x0) / (x1 - x0) * (t1 - t0);
       }
-
-      return { t: Math.round(time) as UTCTimestamp, p: Number(price), logical: logicalNum };
+      return { t: time as UTCTimestamp, p: Number(price), logical: logicalNum };
     },
-    [candleSeriesRef, xToLogicalFuture, candleStepSeconds]
+    [chartRef, candleSeriesRef, xToLogicalFuture, candleStepSeconds, getDisplayCandles]
   );
 
   const screenToData = React.useCallback(
     (x: number, y: number): Point | null => {
-      const chart = chartRef.current;
-      const series = candleSeriesRef.current;
-      if (!chart || !series) return null;
-
-      const price = series.coordinateToPrice(y);
-      const ts: any = chart.timeScale();
-      const time = ts.coordinateToTime?.(x);
-      const logical = Number(ts.coordinateToLogical?.(x));
-      if (price == null || time == null) return null;
-
-      return {
-        t: time as UTCTimestamp,
-        p: Number(price),
-        logical: Number.isFinite(logical) ? logical : undefined,
-      };
+      return pointToData(x, y);
     },
-    [chartRef, candleSeriesRef]
+    [pointToData]
   );
 
   // Convert an absolute market time to X even when the current timeframe
@@ -454,38 +439,22 @@ React.useEffect(() => {
       const lastIndex = candles.length - 1;
       const firstTime = Number(candles[0].time);
       const lastTime = Number(candles[lastIndex].time);
-      let logical: number;
-
-      if (target > lastTime) {
-        logical = lastIndex + (target - lastTime) / candleStepSeconds();
-      } else if (target < firstTime) {
-        logical = (target - firstTime) / candleStepSeconds();
-      } else {
-        let lo = 0, hi = lastIndex;
-        while (lo < hi) {
-          const mid = (lo + hi) >> 1;
-          if (Number(candles[mid].time) < target) lo = mid + 1;
-          else hi = mid;
-        }
-        const i1 = Math.min(lastIndex, lo);
-        const i0 = Math.max(0, i1 - 1);
-        const t0 = Number(candles[i0].time);
-        const t1 = Number(candles[i1].time);
-        logical = i0 === i1 || t1 === t0 ? i0 : i0 + (target - t0) / (t1 - t0);
+      const at = (i: number) => ts.timeToCoordinate(candles[i].time);
+      const firstX = at(0), lastX = at(lastIndex);
+      if (firstX == null || lastX == null) return null;
+      const spacing = Math.max(0.001, ts.options().barSpacing);
+      if (target > lastTime) return lastX + (target - lastTime) / candleStepSeconds() * spacing;
+      if (target < firstTime) return firstX + (target - firstTime) / candleStepSeconds() * spacing;
+      let lo = 0, hi = lastIndex;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (Number(candles[mid].time) < target) lo = mid + 1; else hi = mid;
       }
-
-      const direct = ts.logicalToCoordinate(logical as any);
-      if (direct != null && Number.isFinite(Number(direct))) return Number(direct);
-
-      // Last-resort inverse of xToLogicalFuture. This keeps saved RECT/FIBO
-      // stable even if lightweight-charts refuses a coordinate beyond last tick.
-      const range = ts.getVisibleLogicalRange();
-      if (!range || Number(range.to) === Number(range.from)) return null;
-      const apiWidth = Number((ts as any).width?.());
-      const paneWidth = Number.isFinite(apiWidth) && apiWidth > 0
-        ? apiWidth
-        : Math.max(1, canvas.clientWidth);
-      return ((logical - Number(range.from)) / (Number(range.to) - Number(range.from))) * paneWidth;
+      const i0 = Math.max(0, lo - 1), i1 = lo;
+      const x0 = at(i0), x1 = at(i1);
+      if (x0 == null || x1 == null) return null;
+      const t0 = Number(candles[i0].time), t1 = Number(candles[i1].time);
+      return t0 === t1 ? x1 : x0 + (target - t0) / (t1 - t0) * (x1 - x0);
     },
     [chartRef, candleStepSeconds, getDisplayCandles]
   );
@@ -942,7 +911,6 @@ if (o.type === "FIBO") {
     [chartRef, candleSeriesRef, dataToPoint, marketTimeToX, fiboLevels]
   );
 
-  const zoneBandCache = React.useRef(new Map<string, number>());
   const drawTradeZones = React.useCallback((ctx: CanvasRenderingContext2D) => {
     const spec = tradeZoneSpec;
     const chart = chartRef.current;
@@ -959,16 +927,7 @@ if (o.type === "FIBO") {
     const tps = (levels.tps?.length ? levels.tps : levels.tp != null ? [levels.tp] : [])
       .filter(Number.isFinite).slice(0, 3) as number[];
     const side: "BUY" | "SELL" = levels.side ?? (tps[0] != null && tps[0] < levels.entry ? "SELL" : "BUY");
-    const risk = Math.max(1e-9, Math.abs(levels.entry - levels.sl));
-    const maxEntryHalf = risk * 0.10;
-    const ez = levels.zones?.find(z => z.label === "ENTRY");
-    let entryHalf = maxEntryHalf;
-    if (ez && Number.isFinite(ez.from) && Number.isFinite(ez.to)) {
-      entryHalf = Math.min(Math.max(Math.abs(ez.to - ez.from) / 2, risk * 0.025), maxEntryHalf);
-    }
-
     const bands: Array<{from:number;to:number;kind:"ENTRY"|"SL"|"TP1"|"TP2"|"TP3"}> = [
-      { from: levels.entry - entryHalf, to: levels.entry + entryHalf, kind: "ENTRY" },
       { from: levels.sl, to: levels.entry, kind: "SL" },
     ];
     if (side === "BUY") {
@@ -981,38 +940,6 @@ if (o.type === "FIBO") {
       if (tps[2] != null && tps[1] != null) bands.push({from:tps[2],to:tps[1],kind:"TP3"});
     }
 
-    // AUTO ATR14: visual-only cushions around fixed ENTRY/SL/TP prices.
-    // Never change the actual levels or risk/reward calculation.
-    const candlesForAtr = candlesCacheRef.current;
-    const closed = candlesForAtr.length > 1 ? candlesForAtr.slice(0, -1) : candlesForAtr;
-    const recent = closed.slice(-80);
-    const trValues: number[] = [];
-    for (let i = 1; i < recent.length; i++) {
-      const c = recent[i] as any;
-      const prev = recent[i - 1] as any;
-      const high = Number(c.high), low = Number(c.low), prevClose = Number(prev.close);
-      if ([high, low, prevClose].every(Number.isFinite)) {
-        trValues.push(Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose)));
-      }
-    }
-    let atr14 = 0;
-    if (trValues.length >= 14) {
-      atr14 = trValues.slice(0, 14).reduce((a, b) => a + b, 0) / 14;
-      for (let i = 14; i < trValues.length; i++) {
-        atr14 = (atr14 * 13 + trValues[i]) / 14;
-      }
-    }
-    const averageRange = trValues.length
-      ? trValues.slice(-14).reduce((a, b) => a + b, 0) / Math.min(14, trValues.length)
-      : 0;
-    const volatility = Math.max(atr14, averageRange * 0.75);
-    const computedHalfBand = Math.max(
-      risk * 0.025,
-      Math.min(risk * 0.30, volatility * 0.40)
-    );
-    const bandKey = `${symbol}|${levels.entry}|${levels.sl}|${tps.join(",")}`;
-    if (!zoneBandCache.current.has(bandKey)) zoneBandCache.current.set(bandKey, computedHalfBand);
-    const halfBand = zoneBandCache.current.get(bandKey) ?? computedHalfBand;
     const zoneCenters: Array<{ kind: "ENTRY" | "SL" | "TP1" | "TP2" | "TP3"; price: number }> = [
       { kind: "ENTRY", price: levels.entry },
       { kind: "SL", price: levels.sl },
@@ -1033,28 +960,24 @@ if (o.type === "FIBO") {
       const y2 = series.priceToCoordinate(b.to);
       if (y1 == null || y2 == null) continue;
       const top = Math.min(Number(y1), Number(y2));
-      const h = Math.max(b.kind === "ENTRY" ? 18 : 6, Math.abs(Number(y2)-Number(y1)));
-      ctx.fillStyle = fillFor(b.kind); ctx.strokeStyle = strokeFor(b.kind); ctx.lineWidth = b.kind === "ENTRY" ? 2 : 1;
-      ctx.beginPath(); ctx.roundRect(x, top, w, h, b.kind === "ENTRY" ? 10 : 6); ctx.fill(); ctx.stroke();
+      const h = Math.abs(Number(y2) - Number(y1));
+      // Compact mode: omit oversized fills, never move actual price levels.
+      if (!Number.isFinite(h) || h < 1 || h > Math.min(180, canvas.clientHeight * 0.30)) continue;
+      ctx.fillStyle = fillFor(b.kind); ctx.strokeStyle = strokeFor(b.kind); ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.roundRect(x, top, w, h, 6); ctx.fill(); ctx.stroke();
     }
 
-    // Highlight ATR-sized zones centered on the original fixed price lines.
-    // Existing SL/TP risk blocks remain untouched behind these bands.
+    // Fixed CSS-pixel thickness, independent of price-axis zoom and ATR.
     for (const z of zoneCenters) {
-      const topPrice = z.price + halfBand;
-      const bottomPrice = z.price - halfBand;
-      const yTop = series.priceToCoordinate(topPrice);
-      const yBottom = series.priceToCoordinate(bottomPrice);
       const yCenter = series.priceToCoordinate(z.price);
-      if (yTop == null || yBottom == null || yCenter == null) continue;
-      const rawH = Math.abs(Number(yBottom) - Number(yTop));
-      const height = Math.max(18, rawH);
+      if (yCenter == null || !Number.isFinite(Number(yCenter))) continue;
+      const height = 12;
       const top = Number(yCenter) - height / 2;
       ctx.fillStyle = fillFor(z.kind);
       ctx.strokeStyle = strokeFor(z.kind);
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.roundRect(x, top, w, height, 7);
+      ctx.roundRect(x, top, w, height, 5);
       ctx.fill();
       ctx.stroke();
     }
@@ -1675,73 +1598,14 @@ if (o.type === "FIBO") {
             // MOVE całego obiektu po BARACH + CENIE.
             // Nie przeliczamy osobno punktów przez coordinateToTime(), bo przy
             // pan/zoom powodowało to "latanie" i zmianę szerokości RECT/FIBO.
-            const chart = chartRef.current;
-            const series = candleSeriesRef.current;
-            const candles = candlesCacheRef.current;
-            const ts = chart?.timeScale();
-
-            const startLocalX = dragRef.current.startClientX - rect.left;
-            const startLocalY = dragRef.current.startClientY - rect.top;
-            const startLogical = ts?.coordinateToLogical(startLocalX);
-            const currentLogical = ts?.coordinateToLogical(localX);
-            const startPrice = series?.coordinateToPrice(startLocalY);
-            const currentPrice = series?.coordinateToPrice(localY);
-
-            const barDelta =
-              startLogical != null && currentLogical != null
-                ? Number(currentLogical) - Number(startLogical)
-                : 0;
-            const priceDelta =
-              startPrice != null && currentPrice != null
-                ? Number(currentPrice) - Number(startPrice)
-                : 0;
-
-            const indexForTime = (t: UTCTimestamp) => {
-              let best = 0;
-              let bestD = Infinity;
-              const target = Number(t);
-              for (let i = 0; i < candles.length; i++) {
-                const d = Math.abs(Number(candles[i].time) - target);
-                if (d < bestD) { bestD = d; best = i; }
-              }
-              return best;
-            };
-
             const shiftPointStable = (pt: Point): Point => {
-              // Preserve the exact logical anchor while moving. Never clamp a BOX
-              // to the last RENKO brick; future-space must remain drawable.
-              const baseLogical = Number.isFinite(Number(pt.logical))
-                ? Number(pt.logical)
-                : Number(ts?.coordinateToLogical(dataToPoint(pt)?.x ?? 0));
-              const nextLogical = Number.isFinite(baseLogical) ? baseLogical + barDelta : NaN;
-              if (Number.isFinite(nextLogical)) {
-                const step = candleStepSeconds();
-                const last = candles.length - 1;
-                let nextTime = Number(pt.t);
-                if (candles.length) {
-                  if (nextLogical >= 0 && nextLogical <= last) {
-                    const lo = Math.max(0, Math.min(Math.floor(nextLogical), last));
-                    const hi = Math.max(0, Math.min(Math.ceil(nextLogical), last));
-                    const frac = nextLogical - lo;
-                    const t0 = Number(candles[lo].time);
-                    const t1 = Number(candles[hi].time);
-                    nextTime = lo === hi ? t0 : t0 + (t1 - t0) * frac;
-                  } else if (nextLogical > last) {
-                    nextTime = Number(candles[last].time) + (nextLogical - last) * step;
-                  } else {
-                    nextTime = Number(candles[0].time) + nextLogical * step;
-                  }
-                }
-                return { t: Math.round(nextTime) as UTCTimestamp, p: pt.p + priceDelta, logical: nextLogical };
-              }
-              return { ...pt, p: pt.p + priceDelta };
+              const projected = dataToPoint(pt);
+              return projected ? pointToData(projected.x + dx, projected.y + dy) ?? pt : pt;
             };
-
             if (startObj.type === "VLINE") {
-              if (!candles.length) return o;
-              const idx = indexForTime(startObj.t);
-              const next = Math.max(0, Math.min(candles.length - 1, Math.round(idx + barDelta)));
-              return { ...o, t: candles[next].time as UTCTimestamp } as AnyObj;
+              const x = marketTimeToX(startObj.t);
+              const next = x == null ? null : pointToData(x + dx, localY);
+              return next ? { ...o, t: next.t } as AnyObj : o;
             }
 
             if (
@@ -1910,7 +1774,7 @@ if (o.type === "FIBO") {
       } as AnyObj);
 
       drawingPathRef.current = [];
-      onDrawToolChange?.("SELECT");
+      if (activeDrawTool !== "BRUSH") onDrawToolChange?.("SELECT");
     }
   };
   // Draggable Fibonacci editor. Position is UI-only and does not modify drawings.
@@ -2171,7 +2035,7 @@ if (o.type === "FIBO") {
       : "crosshair",
   }}
   onWheel={(e) => {
-    if (activeDrawTool !== "SELECT") return;
+    if (e.deltaY === 0) return;
     e.stopPropagation();
     e.preventDefault();
 
@@ -2202,15 +2066,10 @@ if (o.type === "FIBO") {
         range.to - range.from;
 
       onManualPanStart?.();
-      if (e.ctrlKey) {
-        const factor = e.deltaY > 0 ? 1.12 : 0.88;
-        const nextSpan = Math.max(8, Math.min(5000, span * factor));
-        const anchor = range.from + span * ratio;
-        scale.setVisibleLogicalRange({ from: anchor - nextSpan * ratio, to: anchor + nextSpan * (1 - ratio) });
-      } else {
-        const delta = e.deltaY || e.deltaX;
-        onVerticalScroll?.(delta);
-      }
+      const factor = e.deltaY > 0 ? 1.12 : 0.88;
+      const nextSpan = Math.max(8, Math.min(5000, span * factor));
+      const anchor = range.from + span * ratio;
+      scale.setVisibleLogicalRange({ from: anchor - nextSpan * ratio, to: anchor + nextSpan * (1 - ratio) });
       // Lightweight Charts applies the new logical range asynchronously.
       // Redraw the market-coordinate overlay for a few frames so ENTRY/SL/TP
       // and drawings stay locked to their TIME + PRICE while wheel-zooming.
