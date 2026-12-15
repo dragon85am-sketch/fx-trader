@@ -968,8 +968,17 @@ if (o.type === "FIBO") {
       const h = Math.abs(Number(y2) - Number(y1));
       // Keep fills at actual prices; canvas clipping handles offscreen levels.
       if (!Number.isFinite(top) || !Number.isFinite(h) || h <= 0) continue;
-      ctx.fillStyle = fillFor(b.kind); ctx.strokeStyle = strokeFor(b.kind); ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.roundRect(x, top, w, h, 6); ctx.fill(); ctx.stroke();
+      // Keep exact price levels; fade oversized fills instead of stretching an opaque block.
+      const maxVisualHeight = Math.max(1, Math.min(180, plotHeight * 0.30));
+      const opacity = Math.min(1, maxVisualHeight / h);
+      const visibleTop = Math.max(0, top);
+      const visibleBottom = Math.min(plotHeight, top + h);
+      if (visibleBottom <= visibleTop) continue;
+      ctx.save();
+      ctx.globalAlpha *= opacity;
+      ctx.fillStyle = fillFor(b.kind);
+      ctx.fillRect(x, visibleTop, w, visibleBottom - visibleTop);
+      ctx.restore();
     }
 
     // Fixed CSS-pixel thickness, independent of price-axis zoom and ATR.
