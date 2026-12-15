@@ -4553,21 +4553,6 @@ kineticScroll: {
               symbol={symbol}
               timeframe={tf ?? "default"}
               getDisplayCandles={() => displayCacheRef.current}
-              onVerticalScroll={(delta) => {
-                const chart = chartRef.current;
-                const series = candleSeriesRef.current;
-                if (!chart || !series || !containerRef.current) return;
-                const h = Math.max(1, containerRef.current.clientHeight - 30);
-                const top = series.coordinateToPrice(0);
-                const bottom = series.coordinateToPrice(h);
-                if (top == null || bottom == null || top <= bottom) return;
-                const range = v6ManualPriceRangeRef.current ?? {min: bottom, max: top};
-                const shift = -Math.max(-120, Math.min(120, delta)) / h * (top - bottom);
-                v6ManualPriceRangeRef.current = {min: range.min + shift, max: range.max + shift};
-                for (const item of v6PriceSeries()) item.applyOptions({autoscaleInfoProvider: v6PriceRangeProvider as any} as any);
-                chart.priceScale("right").applyOptions({autoScale: true});
-                scheduleOverlayRefresh();
-              }}
               tradeZoneSpec={tradeZoneCanvasSpec}
               onManualPanStart={() => {
                 manualPanRef.current = true;
