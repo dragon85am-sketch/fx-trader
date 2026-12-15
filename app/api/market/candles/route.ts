@@ -235,7 +235,13 @@ export async function GET(req: NextRequest) {
   try {
     const interval = req.nextUrl.searchParams.get("interval") || "1min";
     const requested = Number(req.nextUrl.searchParams.get("limit") || "300");
-    const limit = Math.max(1, Math.min(2000, Number.isFinite(requested) ? requested : 300));
+    const limit = Math.max(
+  1,
+  Math.min(
+    interval === "1min" ? 10080 : 2000,
+    Number.isFinite(requested) ? requested : 300
+  )
+);
 
     if (!ALLOWED.has(interval)) {
       return NextResponse.json({ status: "error", message: `Unsupported interval: ${interval}` }, { status: 400 });
