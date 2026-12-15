@@ -953,6 +953,11 @@ if (o.type === "FIBO") {
     const strokeFor = (k:string) => k === "SL" ? "rgba(239,68,68,.82)" : k === "ENTRY" ? (side === "BUY" ? "rgba(16,185,129,.95)" : "rgba(239,68,68,.95)") : "rgba(16,185,129,.60)";
 
     ctx.save();
+    const plotWidth = Math.max(0, Math.min(canvas.clientWidth, chart.timeScale().width()));
+    const plotHeight = Math.max(0, canvas.clientHeight - chart.timeScale().height());
+    ctx.beginPath();
+    ctx.rect(0, 0, plotWidth, plotHeight);
+    ctx.clip();
     ctx.font = "700 11px Inter, Arial";
     ctx.textBaseline = "middle";
     for (const b of bands) {
@@ -961,8 +966,8 @@ if (o.type === "FIBO") {
       if (y1 == null || y2 == null) continue;
       const top = Math.min(Number(y1), Number(y2));
       const h = Math.abs(Number(y2) - Number(y1));
-      // Compact mode: omit oversized fills, never move actual price levels.
-      if (!Number.isFinite(h) || h < 1 || h > Math.min(180, canvas.clientHeight * 0.30)) continue;
+      // Keep fills at actual prices; canvas clipping handles offscreen levels.
+      if (!Number.isFinite(top) || !Number.isFinite(h) || h <= 0) continue;
       ctx.fillStyle = fillFor(b.kind); ctx.strokeStyle = strokeFor(b.kind); ctx.lineWidth = 1;
       ctx.beginPath(); ctx.roundRect(x, top, w, h, 6); ctx.fill(); ctx.stroke();
     }
@@ -2035,9 +2040,9 @@ if (o.type === "FIBO") {
       : "crosshair",
   }}
   onWheel={(e) => {
-    if (e.deltaY === 0) return;
     e.stopPropagation();
     e.preventDefault();
+    if (!Number.isFinite(e.deltaY) || e.deltaY === 0) return;
 
     const chart = chartRef.current;
     if (!chart) return;
@@ -2053,13 +2058,13 @@ if (o.type === "FIBO") {
         0,
         Math.min(
           e.clientX - rect.left,
-          rect.width
+          scale.width()
         )
       );
 
       const ratio =
-        rect.width > 0
-          ? mouseX / rect.width
+        scale.width() > 0
+          ? mouseX / scale.width()
           : 0.5;
 
       const span =
