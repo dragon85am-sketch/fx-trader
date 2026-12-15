@@ -2654,6 +2654,16 @@ export default function MarketScannerPage() {
   const [oscillatorCrosshairTime, setOscillatorCrosshairTime] = React.useState<number|null>(null);
   const [oscillatorExternalTime, setOscillatorExternalTime] = React.useState<number|null>(null);
   const [oscillatorSnapshot, setOscillatorSnapshot] = React.useState<OscillatorChartSnapshot | null>(null);
+  // Wheel is reserved for chart zoom on this scanner page.
+  // Cancel the browser default without stopping chart wheel handlers.
+  React.useEffect(() => {
+    const preventPageWheel = (event: WheelEvent) => {
+      if (event.cancelable) event.preventDefault();
+    };
+    window.addEventListener("wheel", preventPageWheel, { capture: true, passive: false });
+    return () => window.removeEventListener("wheel", preventPageWheel, true);
+  }, []);
+
   React.useEffect(() => {
     setOscillatorExternalTime(null);
     setOscillatorCrosshairTime(null);
