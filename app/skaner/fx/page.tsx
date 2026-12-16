@@ -2658,7 +2658,7 @@ export default function MarketScannerPage() {
   // Cancel the browser default without stopping chart wheel handlers.
   React.useEffect(() => {
     const preventPageWheel = (event: WheelEvent) => {
-      if (event.cancelable) event.preventDefault();
+      if (!event.ctrlKey && event.cancelable) event.preventDefault();
     };
     window.addEventListener("wheel", preventPageWheel, { capture: true, passive: false });
     return () => window.removeEventListener("wheel", preventPageWheel, true);
@@ -3821,7 +3821,7 @@ if (closedNow.length) {
       const newestIncoming = Number(incoming[incoming.length - 1].time);
       const newestExisting = Number(existing[existing.length - 1]?.time ?? 0);
       // An older archive or temporarily degraded response cannot replace LIVE.
-      if (newestExisting > newestIncoming + step * 3) return;
+      if (label !== "archive" && newestExisting > newestIncoming + step * 3) return;
       const merged = new Map<number, Candle>();
       for (const candle of existing) merged.set(Number(candle.time), candle);
       for (const candle of incoming) {
@@ -4021,7 +4021,7 @@ if (closedNow.length) {
 
       try {
         setRenkoLoading(true);
-        const result = await fetchAutoCandles(selected.symbol, renkoTf, source);
+        const result = await fetchAutoCandles(selected.symbol, renkoTf, source, renkoTf === "M1" ? 10_080 : 300);
         if (!alive) return;
         setRenkoHistory({key: `${selected.symbol}|${renkoTf}|${source}`, candles: result.candles ?? []});
       } catch (error) {

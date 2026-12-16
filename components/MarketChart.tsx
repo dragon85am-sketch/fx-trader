@@ -3207,7 +3207,7 @@ kineticScroll: {
       const lastT = last.time as number;
 
       if (t === lastT) rawCacheRef.current = [...raw.slice(0, -1), lc];
-      else if (t > lastT) rawCacheRef.current = [...raw, lc].slice(-900);
+      else if (t > lastT) rawCacheRef.current = [...raw, lc].slice(-(tf === "M1" ? 10_080 : 900));
       else return;
     }
 
@@ -3563,10 +3563,24 @@ kineticScroll: {
         // Ruch w dół = większy zakres cen.
         // Ruch w górę = mniejszy zakres cen.
         const factor = Math.exp(dy * 0.008);
-        const span = initialSpan * factor;
-
-        const minValue = center - span / 2;
-        const maxValue = center + span / 2;
+        let span = initialSpan * factor;
+        let axisCenter = center;
+        // Keep the complete active trade visible while manually scaling prices.
+        if (activeLevels) {
+          const prices = [activeLevels.entry, activeLevels.sl,
+            ...(activeLevels.tps?.length ? activeLevels.tps : [activeLevels.tp])]
+            .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+          if (prices.length >= 2) {
+            const lo = Math.min(...prices);
+            const hi = Math.max(...prices);
+            const pad = Math.max((hi - lo) * 0.08, 1e-12);
+            span = Math.max(span, hi - lo + 2 * pad);
+            axisCenter = Math.max(hi + pad - span / 2,
+              Math.min(lo - pad + span / 2, center));
+          }
+        }
+        const minValue = axisCenter - span / 2;
+        const maxValue = axisCenter + span / 2;
 
         // Lightweight Charts nie udostępnia publicznego setVisibleRange()
         // dla priceScale. Dlatego wymuszamy zakres przez autoscaleInfoProvider
@@ -3586,7 +3600,7 @@ kineticScroll: {
         e.stopPropagation();
       } catch {}
     },
-    []
+    [activeLevels, v6PriceSeries, v6PriceRangeProvider, scheduleOverlayRefresh]
   );
 
   const endPriceAxisDrag = React.useCallback(
@@ -4067,6 +4081,7 @@ kineticScroll: {
   }, []);
 
   const handlePlotWheel = React.useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.ctrlKey || !Number.isFinite(e.deltaY) || e.deltaY === 0) return;
     if (activeDrawTool !== "SELECT") return;
     const chart = chartRef.current;
     if (!chart) return;

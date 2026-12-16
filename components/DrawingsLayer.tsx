@@ -970,7 +970,7 @@ if (o.type === "FIBO") {
       if (!Number.isFinite(top) || !Number.isFinite(h) || h <= 0) continue;
       // Keep exact price levels; fade oversized fills instead of stretching an opaque block.
       const maxVisualHeight = Math.max(1, Math.min(180, plotHeight * 0.30));
-      const opacity = Math.min(1, maxVisualHeight / h);
+      const opacity = Math.max(0.65, Math.min(1, maxVisualHeight / h));
       const visibleTop = Math.max(0, top);
       const visibleBottom = Math.min(plotHeight, top + h);
       if (visibleBottom <= visibleTop) continue;
@@ -2049,6 +2049,7 @@ if (o.type === "FIBO") {
       : "crosshair",
   }}
   onWheel={(e) => {
+    if (e.ctrlKey) return; // Browser page zoom.
     e.stopPropagation();
     e.preventDefault();
     if (!Number.isFinite(e.deltaY) || e.deltaY === 0) return;
