@@ -2798,7 +2798,7 @@ export default function MarketScannerPage() {
   }, []);
 
   const [panelH, setPanelH] = React.useState<number>(780);
-  const [chartHeight, setChartHeight] = React.useState<number>(750);
+  const [chartHeight, setChartHeight] = React.useState<number>(690);
 
   const candlesCache = React.useRef<Map<string, Candle[]>>(new Map());
   const sortedHistoryRef = React.useRef<{ source: Candle[]; sorted: Candle[] } | null>(null);
