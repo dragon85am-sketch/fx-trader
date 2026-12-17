@@ -3109,21 +3109,27 @@ React.useEffect(() => {
     const panel = rightPanelRef.current;
     if (!anchor || !panel) return;
     const measure = () => {
-      const top = anchor.getBoundingClientRect().top;
+      // Measure the unscrolled layout, not the current viewport position.
+      let top = anchor.getBoundingClientRect().top;
+      if (landscapeFullscreen) {
+        top -= panel.getBoundingClientRect().top;
+      }
+      for (let parent = anchor.parentElement; parent; parent = parent.parentElement) {
+        if (parent === document.scrollingElement) break;
+        top += parent.scrollTop;
+        if (landscapeFullscreen && parent === panel) break;
+      }
+      if (!landscapeFullscreen) top += window.scrollY;
       const bottom = Math.min(window.innerHeight, window.visualViewport?.height ?? window.innerHeight);
       setFitBudget(Math.max(0, Math.floor(bottom - Math.max(0, top) - 24)));
     };
     measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(panel);
-    if (anchor.parentElement) observer.observe(anchor.parentElement);
+    const frame = window.requestAnimationFrame(measure);
     window.addEventListener("resize", measure);
-    window.addEventListener("scroll", measure, true);
     window.visualViewport?.addEventListener("resize", measure);
     return () => {
-      observer.disconnect();
+      window.cancelAnimationFrame(frame);
       window.removeEventListener("resize", measure);
-      window.removeEventListener("scroll", measure, true);
       window.visualViewport?.removeEventListener("resize", measure);
     };
   }, [landscapeFullscreen, activeOscillators.length]);
