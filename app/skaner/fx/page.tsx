@@ -3103,10 +3103,38 @@ React.useEffect(() => {
   // Fullscreen = tryb CHART MODE na każdej orientacji.
   // Nie polegamy na orientation state, bo część mobilnych przeglądarek
   // aktualizuje fullscreen/orientation w różnej kolejności.
-  const fullscreenChartHeight = Math.max(
-    220,
-    viewportH - 225
-  );
+  const [fitBudget, setFitBudget] = React.useState<number | null>(null);
+  React.useLayoutEffect(() => {
+    const anchor = chartPreviewRef.current;
+    const panel = rightPanelRef.current;
+    if (!anchor || !panel) return;
+    const measure = () => {
+      const top = anchor.getBoundingClientRect().top;
+      const bottom = Math.min(window.innerHeight, window.visualViewport?.height ?? window.innerHeight);
+      setFitBudget(Math.max(0, Math.floor(bottom - Math.max(0, top) - 24)));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(panel);
+    if (anchor.parentElement) observer.observe(anchor.parentElement);
+    window.addEventListener("resize", measure);
+    window.addEventListener("scroll", measure, true);
+    window.visualViewport?.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("scroll", measure, true);
+      window.visualViewport?.removeEventListener("resize", measure);
+    };
+  }, [landscapeFullscreen, activeOscillators.length]);
+  const availableChartSpace = fitBudget ?? Math.max(220, viewportH - 225);
+  const oscillatorCount = activeOscillators.length;
+  const oscillatorPlotCap = oscillatorCount ? Math.max(64, Math.min(200,
+    Math.floor((availableChartSpace * (landscapeFullscreen ? 0.20 : 0.22)) / oscillatorCount - 58))) : 0;
+  const fittedChartHeight = Math.max(180, Math.min(
+    landscapeFullscreen ? availableChartSpace : Math.max(180, chartHeight),
+    availableChartSpace - oscillatorCount * (oscillatorPlotCap + 58) - (oscillatorCount ? 8 : 0)
+  ));
 
   React.useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -5507,7 +5535,7 @@ if (closedNow.length) {
                   tf={tf}
                   candles={selectedCandles as any}
                   liveCandle={liveCandle as any}
-                  height={landscapeFullscreen ? fullscreenChartHeight : chartHeight}
+                  height={fittedChartHeight}
                   emaConfigs={emaConfigs}
                   bbConfig={bbConfig}
                   heikinAshi={heikinAshi}
@@ -5537,6 +5565,7 @@ if (closedNow.length) {
                 <OscillatorPanels
                   snapshot={oscillatorSnapshot?.key === chartSyncKey(selected.symbol, tf, renko, heikinAshi) ? oscillatorSnapshot : null}
                   active={activeOscillators}
+                  maxPlotHeight={oscillatorPlotCap || undefined}
                   crosshairTime={oscillatorExternalTime ?? oscillatorCrosshairTime}
                   onCrosshairTimeChange={t=>{setOscillatorExternalTime(t);setOscillatorCrosshairTime(t);}}
                   onRemove={n => setActiveOscillators(p => p.filter(x => x !== n))}

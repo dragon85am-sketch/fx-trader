@@ -52,7 +52,7 @@ export function calculate(name:OscillatorName,c:Candle[],settings:OscillatorSett
  const ta=smooth(tr),p=smooth(pd).map((v,i)=>100*divide(v,ta[i])),m=smooth(md).map((v,i)=>100*divide(v,ta[i]));
  const dx=p.map((v,i)=>100*divide(Math.abs(v-m[i]),v+m[i]));return {lines:[smooth(dx),p,m],colors:["#fbbf24","#34d399","#f87171"],levels:[22]};
 }
-export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCrosshairTimeChange}:{snapshot:OscillatorChartSnapshot|null;active:OscillatorName[];onRemove:(n:OscillatorName)=>void;crosshairTime?:number|null;onCrosshairTimeChange?:(time:number|null)=>void}) {
+export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCrosshairTimeChange,maxPlotHeight}:{snapshot:OscillatorChartSnapshot|null;active:OscillatorName[];onRemove:(n:OscillatorName)=>void;crosshairTime?:number|null;onCrosshairTimeChange?:(time:number|null)=>void;maxPlotHeight?:number}) {
  const candles = snapshot?.candles ?? EMPTY_CANDLES;
  const panelsRef = React.useRef<HTMLDivElement>(null);
  const [projection,setProjection]=React.useState<SyncProjection|null>(null);
@@ -87,7 +87,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
  if(!active.length)return null;
  return <div ref={panelsRef} data-oscillator-sync="v2" className="mt-2 w-full min-w-0 space-y-2" aria-label="Panele oscylatorów">
  {data.map(({name,calc,config})=>{
-  const width=Math.max(1,projection?.width ?? snapshot?.chartWidth ?? 900),height=Math.max(120,Math.min(400,Number(config.panelHeight)||200)),pad=8;
+  const width=Math.max(1,projection?.width ?? snapshot?.chartWidth ?? 900),height=Math.min(maxPlotHeight ?? 400,Math.max(120,Math.min(400,Number(config.panelHeight)||200))),pad=8;
   const [plotLeft,plotRight]=projection&&snapshot?syncClipBounds(projection,snapshot):[0,0];
   // Draw only within the main chart plot, not inside its price-axis margin.
   const plotWidth=Math.max(0,plotRight-plotLeft);
