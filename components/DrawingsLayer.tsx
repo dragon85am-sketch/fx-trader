@@ -58,9 +58,16 @@ const DEFAULT_FIBO_LEVELS: FiboLevel[] = [
   { id: "786", value: 0.786, enabled: true, color: "#0ea5e9" },
   { id: "1000", value: 1, enabled: true, color: "#94a3b8" },
 ];
-// Fibonacci: low -> high = 0..1; high -> low = 1..0.
-function fiboPositionFactor(a: Point, b: Point, level: number) {
-  return b.p < a.p ? 1 - level : level;
+// FX TRADE directional Fibonacci: first anchor = 0, second anchor = 1.
+// Signed price distance automatically reverses levels for a high-to-low drawing.
+function fiboLevelPrice(a: Point, b: Point, level: number) {
+  return a.p + (b.p - a.p) * level;
+}
+function parseFiboValue(value: string): number | null {
+  const normalized = value.trim().replace(",", ".");
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(normalized)) return null;
+  const n = Number(normalized);
+  return Number.isFinite(n) ? n : null;
 }
 
 type BaseObj = {
@@ -174,6 +181,10 @@ const [objs, setObjs] = React.useState<AnyObj[]>([]);
   const previewRef = React.useRef<Point | null>(null);
   React.useEffect(() => { previewRef.current = preview; }, [preview]);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
+  const [fiboEditorId, setFiboEditorId] = React.useState<string | null>(null);
+  const [fiboInputValues, setFiboInputValues] = React.useState<Record<string, string>>({});
+  // First anchor can be completed by a second click or a drag-and-release.
+  const fiboStartRef = React.useRef<{ point: Point; x: number; y: number } | null>(null);
   const [hoverId, setHoverId] = React.useState<string | null>(null);
   const hoverIdRef = React.useRef<string | null>(null);
   const setHoverIdFast = React.useCallback((next: string | null) => {
@@ -187,8 +198,11 @@ const [fiboLevels, setFiboLevels] =
   try {
     const saved = localStorage.getItem("fibo_levels");
 
-    return saved
-      ? JSON.parse(saved)
+    const parsed: unknown = saved ? JSON.parse(saved) : null;
+    return Array.isArray(parsed) && parsed.every((level) =>
+      level && typeof level.id === "string" && Number.isFinite(level.value) &&
+      typeof level.enabled === "boolean" && typeof level.color === "string")
+      ? parsed as FiboLevel[]
       : DEFAULT_FIBO_LEVELS;
   } catch {
     return DEFAULT_FIBO_LEVELS;
@@ -228,10 +242,7 @@ React.useEffect(() => {
   }
 }, [symbol]);
   React.useEffect(() => {
-  localStorage.setItem(
-    "fibo_levels",
-    JSON.stringify(fiboLevels)
-  );
+  try { localStorage.setItem("fibo_levels", JSON.stringify(fiboLevels)); } catch {}
 }, [fiboLevels]);
   const dragRef = React.useRef<{
     id: string | null;
@@ -624,10 +635,14 @@ React.useEffect(() => {
           const insideX = x >= x1 - 10 && x <= x2 + 10;
           if (insideX) {
             for (const level of fiboLevels.filter((level) => level.enabled)) {
-              const yy = a.y + (b.y - a.y) * fiboPositionFactor(o.a, o.b, level.value);
-              if (Math.abs(y - yy) < 10) return o.id;
+              const yy = candleSeriesRef.current?.priceToCoordinate(fiboLevelPrice(o.a, o.b, level.value));
+              if (yy != null && Math.abs(y - Number(yy)) < 10) return o.id;
             }
           }
+          // The frame is also selectable when all levels are disabled.
+          const top = Math.min(a.y, b.y), bottom = Math.max(a.y, b.y);
+          if (insideX && y >= top - 8 && y <= bottom + 8 &&
+              (Math.abs(x - x1) < 8 || Math.abs(x - x2) < 8 || Math.abs(y - top) < 8 || Math.abs(y - bottom) < 8)) return o.id;
           if (distToSegment(mouse, a, b) < 10) return o.id;
         } else {
           if (distToSegment(mouse, a, b) < 10) return o.id;
@@ -827,14 +842,35 @@ React.useEffect(() => {
 if (o.type === "FIBO") {
   const x1 = Math.min(a.x, b.x);
   const x2 = Math.max(a.x, b.x);
+  // Keep the label out of the price axis and inside the visible plot.
+  const scaleWidth = Number(chartRef.current?.timeScale().width());
+  const plotWidth = Number.isFinite(scaleWidth) && scaleWidth > 0
+    ? Math.min(scaleWidth, canvas.clientWidth)
+    : canvas.clientWidth;
+
+  // Draw a permanent, unobtrusive frame independently of enabled levels.
+  ctx.save();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = selected ? "#60a5fa" : "rgba(148,163,184,0.65)";
+  ctx.setLineDash([4, 4]);
+  ctx.strokeRect(x1, Math.min(a.y, b.y), x2 - x1, Math.abs(b.y - a.y));
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+  ctx.stroke();
+  ctx.restore();
 
   ctx.font = "11px Inter, Arial";
   ctx.textBaseline = "middle";
+  ctx.lineWidth = 1;
 
   fiboLevels
     .filter((level) => level.enabled)
     .forEach((level) => {
-      const yy = a.y + (b.y - a.y) * fiboPositionFactor(o.a, o.b, level.value);
+      const price = fiboLevelPrice(o.a, o.b, level.value);
+      const coord = candleSeriesRef.current?.priceToCoordinate(price);
+      if (coord == null || !Number.isFinite(Number(coord))) return;
+      const yy = Number(coord);
 
       ctx.strokeStyle = level.color;
 
@@ -844,7 +880,17 @@ if (o.type === "FIBO") {
       ctx.stroke();
 
       ctx.fillStyle = level.color;
-      ctx.fillText(String(level.value), x1 - 55, yy);
+      const label = String(level.value);
+      const labelWidth = ctx.measureText(label).width;
+      if (x2 >= 0 && x1 <= plotWidth && plotWidth >= labelWidth + 4) {
+        // Prefer just beyond the right edge; if space runs out, keep the label
+        // visible against the right side of the plot instead of the price axis.
+        ctx.save();
+        ctx.textAlign = "left";
+        const labelX = Math.max(2, Math.min(x2 + 7, plotWidth - labelWidth - 2));
+        ctx.fillText(label, labelX, yy);
+        ctx.restore();
+      }
       if (level.description?.trim()) {
         ctx.save();
         ctx.textAlign = "left";
@@ -1213,12 +1259,22 @@ if (o.type === "FIBO") {
       if (target instanceof HTMLElement && (target.isContentEditable || Boolean(target.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]')))) return;
       if (e.key === "Escape") {
         setDraft(null);
+        previewRef.current = null;
         setPreview(null);
+        fiboStartRef.current = null;
+        setFiboEditorId(null);
         onDrawToolChange?.("SELECT");
       }
 
       if ((e.key === "Delete" || e.key === "Backspace") && selectedId) {
-        setObjs((prev) => prev.filter((x) => x.id !== selectedId));
+        const removed = objsRef.current.find((x) => x.id === selectedId);
+        const next = objsRef.current.filter((x) => x.id !== selectedId);
+        objsRef.current = next;
+        setObjs(next);
+        if (removed?.type === "FIBO") {
+          try { localStorage.setItem(getStorageKey(symbol), JSON.stringify(next)); } catch {}
+        }
+        setFiboEditorId(null);
         setSelectedId(null);
       }
     };
@@ -1226,12 +1282,26 @@ if (o.type === "FIBO") {
     window.addEventListener("keydown", onKey);
 
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedId, onDrawToolChange]);
+  }, [selectedId, onDrawToolChange, symbol]);
 
   const addObj = (obj: AnyObj) => {
     const next = [...objsRef.current, obj];
     objsRef.current = next;
     setObjs(next);
+    if (obj.type === "FIBO") {
+      try { localStorage.setItem(getStorageKey(symbol), JSON.stringify(next)); } catch {}
+    }
+  };
+
+  const finishFibo = (a: Point, b: Point) => {
+    const obj: TwoPointObj = { ...makeBase("FIBO"), type: "FIBO", a, b };
+    addObj(obj);
+    setSelectedId(obj.id);
+    setDraft(null);
+    previewRef.current = null;
+    setPreview(null);
+    fiboStartRef.current = null;
+    onDrawToolChange?.("SELECT");
   };
 
   const prepareFastDragStatic = React.useCallback((movingId: string) => {
@@ -1298,11 +1368,19 @@ if (o.type === "FIBO") {
 
     isMouseDownRef.current = true;
 
+    if (activeDrawTool === "FIBO" && !draft) {
+      onManualPanStart?.();
+      setSelectedId(null);
+      setFiboEditorId(null);
+      fiboStartRef.current = { point: p, x: e.clientX, y: e.clientY };
+    }
     if (activeDrawTool === "SELECT") {
       const handleHit = findHitHandle(x, y);
 
       if (handleHit) {
         setSelectedId(handleHit.id);
+        const hit = objsRef.current.find((o) => o.id === handleHit.id);
+        if (hit?.type === "FIBO") onManualPanStart?.();
 
         dragRef.current = {
           id: handleHit.id,
@@ -1310,7 +1388,7 @@ if (o.type === "FIBO") {
           mode: handleHit.mode,
           startClientX: e.clientX,
           startClientY: e.clientY,
-          startObj: objs.find((o) => o.id === handleHit.id) ?? null,
+          startObj: objsRef.current.find((o) => o.id === handleHit.id) ?? null,
         };
 
         chartPanRef.current = {
@@ -1338,6 +1416,7 @@ if (o.type === "FIBO") {
           startObj: objsRef.current.find((o) => o.id === hitId) ?? null,
         };
         const movingObj = dragRef.current.startObj;
+        if (movingObj?.type === "FIBO") onManualPanStart?.();
         if (movingObj && (movingObj.type === "RECT" || movingObj.type === "BRUSH" || movingObj.type === "PATH")) {
           prepareFastDragStatic(hitId);
         }
@@ -1440,6 +1519,11 @@ if (o.type === "FIBO") {
         setDraft(p);
         previewRef.current = p;
         setPreview(p);
+        return;
+      }
+
+      if (activeDrawTool === "FIBO") {
+        finishFibo(draft, p);
         return;
       }
 
@@ -1597,10 +1681,12 @@ if (o.type === "FIBO") {
               return { ...o, sl: p.p };
             }
             if (mode === "a" && "a" in o && "b" in o) {
-              return { ...o, a: p } as AnyObj;
+              const anchor = startObj.type === "FIBO" ? movePoint(startObj.a) ?? o.a : p;
+              return { ...o, a: anchor } as AnyObj;
             }
             if (mode === "b" && "a" in o && "b" in o) {
-              return { ...o, b: p } as AnyObj;
+              const anchor = startObj.type === "FIBO" ? movePoint(startObj.b) ?? o.b : p;
+              return { ...o, b: anchor } as AnyObj;
             }
 
             if (startObj.type === "HLINE") {
@@ -1692,6 +1778,28 @@ if (o.type === "FIBO") {
   const pointerMoveRafRef = React.useRef<number | null>(null);
   const pendingPointerRef = React.useRef<{ clientX: number; clientY: number; canvas: HTMLCanvasElement } | null>(null);
 
+  const processMouseMoveRef = React.useRef(processMouseMove);
+  React.useLayoutEffect(() => { processMouseMoveRef.current = processMouseMove; });
+
+  React.useEffect(() => {
+    // Cancel an unfinished drawing when switching tools, including Escape.
+    setDraft(null);
+    previewRef.current = null;
+    setPreview(null);
+    fiboStartRef.current = null;
+    if (activeDrawTool !== "SELECT") {
+      setSelectedId(null);
+      setFiboEditorId(null);
+    }
+    if (pointerMoveRafRef.current != null) cancelAnimationFrame(pointerMoveRafRef.current);
+    pointerMoveRafRef.current = null;
+    pendingPointerRef.current = null;
+  }, [activeDrawTool, symbol, timeframe]);
+
+  React.useEffect(() => () => {
+    if (pointerMoveRafRef.current != null) cancelAnimationFrame(pointerMoveRafRef.current);
+  }, []);
+
   const handleMouseMove = React.useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
     e.stopPropagation();
     pendingPointerRef.current = {
@@ -1705,11 +1813,11 @@ if (o.type === "FIBO") {
       const next = pendingPointerRef.current;
       pendingPointerRef.current = null;
       if (!next) return;
-      processMouseMove(next.clientX, next.clientY, next.canvas);
+      processMouseMoveRef.current(next.clientX, next.clientY, next.canvas);
     });
-  }, [activeDrawTool, draft, hoverId]);
+  }, []);
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (e?: React.MouseEvent<HTMLCanvasElement>) => {
     // Apply the last coalesced pointer sample before ending the gesture.
     if (pointerMoveRafRef.current != null) {
       cancelAnimationFrame(pointerMoveRafRef.current);
@@ -1720,6 +1828,14 @@ if (o.type === "FIBO") {
     }
     isMouseDownRef.current = false;
     lastBrushScreenRef.current = null;
+    const start = fiboStartRef.current;
+    fiboStartRef.current = null;
+    if (activeDrawTool === "FIBO" && start && e &&
+        Math.hypot(e.clientX - start.x, e.clientY - start.y) >= 5) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const end = pointToData(e.clientX - rect.left, e.clientY - rect.top);
+      if (end) finishFibo(start.point, end);
+    }
 
     const fastPreview = fastDragPreviewRef.current;
     const fastStartObj = dragRef.current.startObj;
@@ -1754,6 +1870,9 @@ if (o.type === "FIBO") {
       dragDirtyRef.current = false;
       // One React/storage commit after the drag is finished.
       setObjs([...objsRef.current]);
+      if (dragRef.current.startObj?.type === "FIBO") {
+        try { localStorage.setItem(getStorageKey(symbol), JSON.stringify(objsRef.current)); } catch {}
+      }
     }
 
     fastDragStaticCanvasRef.current = null;
@@ -1793,6 +1912,7 @@ if (o.type === "FIBO") {
   };
   // Draggable Fibonacci editor. Position is UI-only and does not modify drawings.
   const [fiboPanelPos, setFiboPanelPos] = React.useState({ x: 20, y: 20 });
+  const fiboPanelRef = React.useRef<HTMLDivElement | null>(null);
   const fiboPanelDragRef = React.useRef<{
     active: boolean;
     offsetX: number;
@@ -1819,8 +1939,8 @@ if (o.type === "FIBO") {
       const wrap = wrapRef.current;
       if (!wrap) return;
       const r = wrap.getBoundingClientRect();
-      const panelW = 300;
-      const panelH = Math.min(620, r.height);
+      const panelW = fiboPanelRef.current?.offsetWidth ?? Math.min(420, r.width);
+      const panelH = fiboPanelRef.current?.offsetHeight ?? Math.min(620, r.height);
       setFiboPanelPos({
         x: Math.max(0, Math.min(r.width - panelW, e.clientX - r.left - fiboPanelDragRef.current.offsetX)),
         y: Math.max(0, Math.min(r.height - panelH, e.clientY - r.top - fiboPanelDragRef.current.offsetY)),
@@ -1842,13 +1962,41 @@ if (o.type === "FIBO") {
     (o) => o.id === selectedId && o.type === "FIBO"
   );
 
+  const openFiboEditor = (id: string) => {
+    setSelectedId(id);
+    setFiboInputValues({});
+    setFiboEditorId(id);
+  };
+  const editorOpen = selectedFibo != null && selectedFibo.id === fiboEditorId;
+  React.useEffect(() => {
+    if (fiboEditorId && selectedId !== fiboEditorId) {
+      setFiboEditorId(null);
+      setFiboInputValues({});
+    }
+  }, [selectedId, fiboEditorId]);
+  const fiboInputsValid = fiboLevels.every((level) =>
+    parseFiboValue(fiboInputValues[level.id] ?? String(level.value)) != null);
+
   return (
     <>
-      {selectedFibo && (
-        <div
-          className="absolute z-[100] w-[420px] max-w-full rounded-2xl border border-white/10 bg-[#07111f]/95 p-4 text-white shadow-2xl backdrop-blur"
-          style={{ left: fiboPanelPos.x, top: fiboPanelPos.y }}
+      {selectedFibo && !editorOpen && activeDrawTool === "SELECT" && (
+        <button type="button" data-fx-drawing-canvas="true"
+          className="absolute left-3 top-3 z-[100] rounded-lg border border-sky-400/40 bg-[#07111f] px-3 py-1.5 text-xs font-bold text-white"
+          onPointerDown={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
+          onClick={() => openFiboEditor(selectedFibo.id)}>
+          Ustawienia Fibo
+        </button>
+      )}
+      {editorOpen && (
+        <div
+          ref={fiboPanelRef}
+          data-fx-drawing-canvas="true"
+          className="absolute z-[100] w-[420px] max-w-full max-h-full overflow-y-auto rounded-2xl border border-white/10 bg-[#07111f]/95 p-4 text-white shadow-2xl backdrop-blur"
+          style={{ left: fiboPanelPos.x, top: fiboPanelPos.y, maxHeight: `calc(100% - ${fiboPanelPos.y}px)` }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+          onWheel={(e) => { if (!e.ctrlKey) e.stopPropagation(); }}
         >
           <div
             className="mb-4 flex cursor-move select-none items-center justify-between"
@@ -1862,7 +2010,8 @@ if (o.type === "FIBO") {
               onClick={(e) => {
                 e.stopPropagation();
                 fiboPanelDragRef.current.active = false;
-                setSelectedId(null);
+                setFiboEditorId(null);
+                setFiboInputValues({});
               }}
               onPointerDown={(e) => e.stopPropagation()}
               className="rounded-lg px-2 py-1 text-white/60 hover:bg-white/10 hover:text-white"
@@ -1896,21 +2045,18 @@ if (o.type === "FIBO") {
                 />
 
                 <input
-                  type="number"
-                  step="0.001"
-                  value={level.value}
-                  onChange={(e) =>
-                    setFiboLevels((prev) =>
-                      prev.map((x) =>
-                        x.id === level.id
-                          ? {
-                              ...x,
-                              value: Number(e.target.value),
-                            }
-                          : x
-                      )
-                    )
-                  }
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="Wartość poziomu Fibonacci"
+                  value={fiboInputValues[level.id] ?? String(level.value)}
+                  aria-invalid={parseFiboValue(fiboInputValues[level.id] ?? String(level.value)) == null}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setFiboInputValues((prev) => ({ ...prev, [level.id]: raw }));
+                    const value = parseFiboValue(raw);
+                    if (value != null) setFiboLevels((prev) =>
+                      prev.map((x) => x.id === level.id ? { ...x, value } : x));
+                  }}
                   className="rounded-lg border border-white/10 bg-black/30 px-3 py-2 text-sm text-white outline-none focus:border-sky-400/40"
                 />
 
@@ -1965,9 +2111,10 @@ if (o.type === "FIBO") {
 
   <button
     type="button"
-    onClick={() =>
-      setFiboLevels(DEFAULT_FIBO_LEVELS)
-    }
+    onClick={() => {
+      setFiboInputValues({});
+      setFiboLevels(DEFAULT_FIBO_LEVELS);
+    }}
     className="rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-sm font-bold hover:bg-white/10"
   >
     Reset
@@ -1975,9 +2122,11 @@ if (o.type === "FIBO") {
 
   <button
     type="button"
+    disabled={!fiboInputsValid}
     onClick={(e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (!fiboInputsValid) return;
 
       // Persist the exact values currently visible in the Fibonacci editor.
       try {
@@ -1991,25 +2140,30 @@ if (o.type === "FIBO") {
       // values and colours are visible without another click.
       // Save also finishes editing, matching the user's expectation that
       // clicking the button actually commits the panel changes.
-      setSelectedId(null);
+      setFiboEditorId(null);
+      setFiboInputValues({});
+      requestAnimationFrame(draw);
     }}
     onPointerDown={(e) => {
       // Prevent the chart/drawing canvas underneath the floating panel from
       // swallowing the click before React receives it.
       e.stopPropagation();
     }}
-    className="rounded-xl border border-emerald-400/20 bg-emerald-500/10 px-3 py-2 text-sm font-bold text-emerald-100 hover:bg-emerald-500/20"
+    className="rounded-xl border border-emerald-400/20 bg-emerald-500/10 px-3 py-2 text-sm font-bold text-emerald-100 hover:bg-emerald-500/20 disabled:opacity-40"
   >
     Save
   </button>
 </div>
+{!fiboInputsValid && <p className="mt-2 text-xs text-amber-300">Wpisz poprawną wartość każdego poziomu.</p>}
 
           <button
             type="button"
             onClick={() => {
-              setObjs((prev) =>
-                prev.filter((x) => x.id !== selectedId)
-              );
+              const next = objsRef.current.filter((x) => x.id !== selectedId);
+              objsRef.current = next;
+              setObjs(next);
+              try { localStorage.setItem(getStorageKey(symbol), JSON.stringify(next)); } catch {}
+              setFiboEditorId(null);
               setSelectedId(null);
             }}
             className="mt-3 w-full rounded-xl border border-red-400/20 bg-red-500/10 px-3 py-2 text-sm font-bold text-red-100 hover:bg-red-500/20"
@@ -2099,7 +2253,17 @@ if (o.type === "FIBO") {
   }}
   onMouseDown={handleMouseDown}
   onMouseMove={handleMouseMove}
-  onMouseUp={(e) => { e.stopPropagation(); handleMouseUp(); }}
+  onMouseUp={(e) => { e.stopPropagation(); handleMouseUp(e); }}
+  onDoubleClick={(e) => {
+    if (activeDrawTool !== "SELECT") return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    const id = findHitHandle(x, y)?.id ?? findHitObject(x, y);
+    if (id && objsRef.current.some((o) => o.id === id && o.type === "FIBO")) {
+      e.stopPropagation();
+      openFiboEditor(id);
+    }
+  }}
   onMouseLeave={(e) => { e.stopPropagation();
     if (isMouseDownRef.current) handleMouseUp();
     setHoverIdFast(null);
