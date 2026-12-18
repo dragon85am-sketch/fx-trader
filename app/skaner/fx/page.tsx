@@ -2604,6 +2604,7 @@ export default function MarketScannerPage() {
   const [source, setSource] = React.useState<DataSource>(DEFAULT_SOURCE);
   const [tf, setTf] = React.useState<Timeframe>("M5");
   const [selectedSymbol, setSelectedSymbol] = React.useState<string>("BTCUSDT");
+  const [marketWatchCenterRevision, setMarketWatchCenterRevision] = React.useState(0);
 
   const [pocScanner, setPocScanner] = React.useState<PocScannerState>({
     symbol: "BTCUSDT",
@@ -4710,7 +4711,7 @@ if (closedNow.length) {
                     ref={(el) => {
                       rowRefs.current[r.symbol] = el;
                     }}
-                    onClick={() => setSelectedSymbol(r.symbol)}
+                    onClick={() => { setSelectedSymbol(r.symbol); setMarketWatchCenterRevision(v => v + 1); }}
                     className={cn(
                       "group grid cursor-pointer grid-cols-[minmax(0,1fr)_28px_51px_40px_42px] items-center gap-2 border-b border-sky-300/[0.07] px-2 py-1.5 text-[11px] transition last:border-b-0 xl:min-h-[36px] xl:px-2.5 xl:py-1.5 xl:text-xs",
                       active
@@ -5536,7 +5537,7 @@ if (closedNow.length) {
 </div>
                 <div ref={chartPreviewRef} />
                 <MarketChart
-                  key={`${selected.symbol}-${tf}`}
+                  key={`${selected.symbol}-${tf}-${marketWatchCenterRevision}`}
                   symbol={selected.symbol}
                   tf={tf}
                   candles={selectedCandles as any}

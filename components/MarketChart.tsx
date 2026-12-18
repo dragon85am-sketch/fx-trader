@@ -2874,15 +2874,22 @@ kineticScroll: {
 
     const keyNow = `${symbol}|${tf ?? ""}`;
     const isNewSeries = seriesKeyRef.current !== keyNow;
-    seriesKeyRef.current = keyNow;
+    // Wait for historical data before consuming the initial viewport reset.
+    const readyForInitialCenter = history.length > 1 && safeForChart.length > 0;
+    if (readyForInitialCenter) seriesKeyRef.current = keyNow;
 
-    if (isNewSeries || modeChanged) {
+    if ((isNewSeries || modeChanged) && readyForInitialCenter) {
       manualPanRef.current = false;
       setDetached(false);
       setFollowOnTick(true);
       v6ManualPriceRangeRef.current = null;
+      for (const priceSeries of v6PriceSeries()) {
+        priceSeries.applyOptions({ autoscaleInfoProvider: undefined } as any);
+      }
       chart.priceScale("right").applyOptions({ autoScale: true });
-      followLatestBar(Math.min(120, Math.max(40, safeForChart.length)));
+      const span = Math.min(120, Math.max(40, safeForChart.length));
+      const to = safeForChart.length - 1 + Math.round(span * 0.15);
+      ts.setVisibleLogicalRange({ from: to - span, to });
     } else if (!modeChanged && followOnTick && !detached && !manualPanRef.current) {
       // A presentation switch restores the previous viewport above. Do not
       // overwrite it in the same render by snapping to the newest bar.
