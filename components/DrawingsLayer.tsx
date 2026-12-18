@@ -49,19 +49,27 @@ type FiboLevel = {
   color: string;
 };
 
+// Use a new preset key so the older custom settings remain untouched.
+const FIBO_LEVELS_STORAGE_KEY = "fibo_levels_retracement_pro_v1";
+const FIBO_DEFAULT_COLOR = "#cbd5e1"; // Light neutral lines for the dark FX TRADE chart.
 const DEFAULT_FIBO_LEVELS: FiboLevel[] = [
-  { id: "0", value: 0, enabled: true, color: "#94a3b8" },
-  { id: "236", value: 0.236, enabled: true, color: "#ef4444" },
-  { id: "382", value: 0.382, enabled: true, color: "#f59e0b" },
-  { id: "500", value: 0.5, enabled: true, color: "#22c55e" },
-  { id: "618", value: 0.618, enabled: true, color: "#10b981" },
-  { id: "786", value: 0.786, enabled: true, color: "#0ea5e9" },
-  { id: "1000", value: 1, enabled: true, color: "#94a3b8" },
+  { id: "0", value: 0, enabled: true, color: FIBO_DEFAULT_COLOR },
+  { id: "382", value: 0.382, enabled: true, color: FIBO_DEFAULT_COLOR, description: "entry ZONE" },
+  { id: "618", value: 0.618, enabled: true, color: FIBO_DEFAULT_COLOR, description: "BIGGER ZONE" },
+  { id: "750", value: 0.75, enabled: true, color: FIBO_DEFAULT_COLOR, description: "closed zone" },
+  { id: "860", value: 0.86, enabled: true, color: FIBO_DEFAULT_COLOR },
+  { id: "1000", value: 1, enabled: true, color: FIBO_DEFAULT_COLOR },
+  { id: "1272", value: 1.272, enabled: true, color: FIBO_DEFAULT_COLOR },
+  { id: "1618", value: 1.618, enabled: true, color: FIBO_DEFAULT_COLOR },
 ];
-// FX TRADE directional Fibonacci: first anchor = 0, second anchor = 1.
-// Signed price distance automatically reverses levels for a high-to-low drawing.
+// Retracement: first anchor = 100%, second = 0%, extensions beyond the first.
 function fiboLevelPrice(a: Point, b: Point, level: number) {
-  return a.p + (b.p - a.p) * level;
+  return b.p + (a.p - b.p) * level;
+}
+function formatFiboLevel(value: number) {
+  return (value * 100).toLocaleString("en-US", {
+    useGrouping: false, minimumFractionDigits: 1, maximumFractionDigits: 6,
+  });
 }
 function parseFiboValue(value: string): number | null {
   const normalized = value.trim().replace(",", ".");
@@ -196,7 +204,7 @@ const [fiboLevels, setFiboLevels] =
 
   React.useState<FiboLevel[]>(() => {
   try {
-    const saved = localStorage.getItem("fibo_levels");
+    const saved = localStorage.getItem(FIBO_LEVELS_STORAGE_KEY);
 
     const parsed: unknown = saved ? JSON.parse(saved) : null;
     return Array.isArray(parsed) && parsed.every((level) =>
@@ -242,7 +250,7 @@ React.useEffect(() => {
   }
 }, [symbol]);
   React.useEffect(() => {
-  try { localStorage.setItem("fibo_levels", JSON.stringify(fiboLevels)); } catch {}
+  try { localStorage.setItem(FIBO_LEVELS_STORAGE_KEY, JSON.stringify(fiboLevels)); } catch {}
 }, [fiboLevels]);
   const dragRef = React.useRef<{
     id: string | null;
@@ -639,10 +647,7 @@ React.useEffect(() => {
               if (yy != null && Math.abs(y - Number(yy)) < 10) return o.id;
             }
           }
-          // The frame is also selectable when all levels are disabled.
-          const top = Math.min(a.y, b.y), bottom = Math.max(a.y, b.y);
-          if (insideX && y >= top - 8 && y <= bottom + 8 &&
-              (Math.abs(x - x1) < 8 || Math.abs(x - x2) < 8 || Math.abs(y - top) < 8 || Math.abs(y - bottom) < 8)) return o.id;
+          // The red anchor line remains selectable even if all levels are disabled.
           if (distToSegment(mouse, a, b) < 10) return o.id;
         } else {
           if (distToSegment(mouse, a, b) < 10) return o.id;
@@ -842,27 +847,21 @@ React.useEffect(() => {
 if (o.type === "FIBO") {
   const x1 = Math.min(a.x, b.x);
   const x2 = Math.max(a.x, b.x);
-  // Keep the label out of the price axis and inside the visible plot.
   const scaleWidth = Number(chartRef.current?.timeScale().width());
   const plotWidth = Number.isFinite(scaleWidth) && scaleWidth > 0
     ? Math.min(scaleWidth, canvas.clientWidth)
     : canvas.clientWidth;
 
-  // Draw a permanent, unobtrusive frame independently of enabled levels.
+  // Horizontal levels and labels stay inside the plot, away from the price axis.
   ctx.save();
-  ctx.lineWidth = 1;
-  ctx.strokeStyle = selected ? "#60a5fa" : "rgba(148,163,184,0.65)";
-  ctx.setLineDash([4, 4]);
-  ctx.strokeRect(x1, Math.min(a.y, b.y), x2 - x1, Math.abs(b.y - a.y));
   ctx.beginPath();
-  ctx.moveTo(a.x, a.y);
-  ctx.lineTo(b.x, b.y);
-  ctx.stroke();
-  ctx.restore();
-
+  ctx.rect(0, 0, plotWidth, canvas.clientHeight);
+  ctx.clip();
   ctx.font = "11px Inter, Arial";
-  ctx.textBaseline = "middle";
+  ctx.textBaseline = "bottom";
+  ctx.textAlign = "right";
   ctx.lineWidth = 1;
+  ctx.setLineDash([]);
 
   fiboLevels
     .filter((level) => level.enabled)
@@ -873,31 +872,29 @@ if (o.type === "FIBO") {
       const yy = Number(coord);
 
       ctx.strokeStyle = level.color;
-
       ctx.beginPath();
       ctx.moveTo(x1, yy);
       ctx.lineTo(x2, yy);
       ctx.stroke();
 
       ctx.fillStyle = level.color;
-      const label = String(level.value);
-      const labelWidth = ctx.measureText(label).width;
-      if (x2 >= 0 && x1 <= plotWidth && plotWidth >= labelWidth + 4) {
-        // Prefer just beyond the right edge; if space runs out, keep the label
-        // visible against the right side of the plot instead of the price axis.
-        ctx.save();
-        ctx.textAlign = "left";
-        const labelX = Math.max(2, Math.min(x2 + 7, plotWidth - labelWidth - 2));
-        ctx.fillText(label, labelX, yy);
-        ctx.restore();
-      }
-      if (level.description?.trim()) {
-        ctx.save();
-        ctx.textAlign = "left";
-        ctx.fillText(level.description.trim(), x1 + 6, yy - 8);
-        ctx.restore();
+      const description = level.description?.trim();
+      const label = formatFiboLevel(level.value) + (description ? " " + description : "");
+      const labelRight = Math.min(x2 - 2, plotWidth - 3);
+      if (x2 >= 0 && x1 <= plotWidth && labelRight > 3) {
+        ctx.fillText(label, labelRight, yy - 3, labelRight - 2);
       }
     });
+
+  // Screenshot-style red anchor line; no filled rectangle or extra frame.
+  ctx.strokeStyle = "#ef4444";
+  ctx.fillStyle = "#ef4444";
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+  ctx.stroke();
+  [a, b].forEach((pt) => ctx.fillRect(pt.x - 2, pt.y - 2, 4, 4));
+  ctx.restore();
 }
 
         if (selected) {
@@ -923,9 +920,14 @@ if (o.type === "FIBO") {
           } else {
             ctx.setLineDash([]);
             [a, b].forEach((pt) => {
-              ctx.beginPath();
-              ctx.arc(pt.x, pt.y, 5, 0, Math.PI * 2);
-              ctx.fill();
+              if (o.type === "FIBO") {
+                ctx.fillStyle = "#ef4444";
+                ctx.fillRect(pt.x - 4, pt.y - 4, 8, 8);
+              } else {
+                ctx.beginPath();
+                ctx.arc(pt.x, pt.y, 5, 0, Math.PI * 2);
+                ctx.fill();
+              }
             });
           }
           ctx.restore();
@@ -2020,6 +2022,7 @@ if (o.type === "FIBO") {
             </button>
           </div>
 
+          <p className="mb-3 text-xs text-white/60">Wpisz wartość dziesiętną: 0.382 = 38.2, 1.272 = 127.2.</p>
           <div className="space-y-3">
             {fiboLevels.map((level) => (
               <div
@@ -2131,7 +2134,7 @@ if (o.type === "FIBO") {
       // Persist the exact values currently visible in the Fibonacci editor.
       try {
         localStorage.setItem(
-          "fibo_levels",
+          FIBO_LEVELS_STORAGE_KEY,
           JSON.stringify(fiboLevels)
         );
       } catch {}
