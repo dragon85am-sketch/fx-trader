@@ -139,6 +139,9 @@ type Row = {
   patternSignalMode?: PatternSignalMode;
   confirmationCount?: 0 | 1 | 2 | 3 | 4;
   confirmationSide?: Side | null;
+  // Only a successful current scanner refresh supplies this proof.
+  autoScanAt?: number;
+  autoReadyProof?: AutoReadyProof;
   higherTfSignal?: Signal;
   tp1Hit?: boolean;
   tp2Hit?: boolean;
@@ -175,9 +178,34 @@ type ActiveTrade = {
   tp2: number;
   tp3: number;
   status: string;
+  confirmation: number | null;
   tp1Hit: boolean;
   tp2Hit: boolean;
 };
+
+type AutoReadyProof = {
+  source: "AUTO_4_OF_4";
+  symbol: string;
+  tf: Timeframe;
+  side: Side;
+  count: 4;
+  candleTime: UTCTimestamp;
+};
+
+function readTradeConfirmation(t: { confirmation?: unknown; confirmationCount?: unknown }): number | null {
+  const values = [t.confirmation, t.confirmationCount].filter((v) => v !== undefined && v !== null);
+  if (!values.length) return null;
+  const counts = values.map((v) => typeof v === "number" || (typeof v === "string" && /^[0-4]$/.test(v)) ? Number(v) : NaN);
+  if (counts.some((v) => !Number.isInteger(v) || v < 0 || v > 4 || v !== counts[0])) return null;
+  return counts[0];
+}
+
+function confirmedAutoTrade(t: { status?: unknown; confirmation?: unknown; confirmationCount?: unknown; side?: unknown; direction?: unknown; entry?: unknown; sl?: unknown; tp1?: unknown; tp2?: unknown; tp3?: unknown }) {
+  const side = t.side ?? t.direction;
+  return t.status === "ACTIVE" && readTradeConfirmation(t) === 4 &&
+    (side === "BUY" || side === "SELL") &&
+    [t.entry, t.sl, t.tp1, t.tp2, t.tp3].every((v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v)));
+}
 
 type Candle = {
   time: UTCTimestamp;
@@ -1986,6 +2014,79 @@ function getPocSummary(cells: PocCell[]) {
 
 const LIQ_THRESHOLD_HIGH = 70;
 
+type AutoScanResult = {
+  fresh: boolean;
+  confirmationCount: 0 | 1 | 2 | 3 | 4;
+  confirmationSide: Side | null;
+  levels?: Levels;
+  signalCandleTime?: UTCTimestamp;
+  autoReadyProof?: AutoReadyProof;
+};
+
+const AUTO_SCAN_PROOF_TTL_MS = 10 * 60_000;
+
+function isFreshAutoScanInput(candles: Candle[], tf: Timeframe, nowMs = Date.now()) {
+  if (candles.length < WMA_SLOW + 5) return false;
+  const step = TIMEFRAME_SECONDS[tf];
+  const last = candles[candles.length - 1];
+  const closed = lastClosedCandle(candles);
+  if (!closed || !step) return false;
+  const lastTime = Number(last.time);
+  const closedTime = Number(closed.time);
+  const now = nowMs / 1000;
+  // Existing indicators use the penultimate, completed bar. Never treat a
+  // stale history or an unclosed bar as proof of a new AUTO setup.
+  return Number.isFinite(lastTime) && Number.isFinite(closedTime) &&
+    closedTime < lastTime &&
+    closedTime + step <= now &&
+    lastTime <= now + 5 &&
+    now - lastTime <= 2 * step &&
+    now - (closedTime + step) <= 2 * step;
+}
+
+function evaluateAutoScanner(symbol: string, tf: Timeframe, candles: Candle[], liquidity: number): AutoScanResult {
+  const empty: AutoScanResult = { fresh: false, confirmationCount: 0, confirmationSide: null };
+  if (!isFreshAutoScanInput(candles, tf)) return empty;
+  const best = getBestConfirmation({
+    candles,
+    emaWmaSignal: getEmaWmaSignal(candles),
+    adxDiSignal: getAdxDiSignal(candles).signal,
+  });
+  const result: AutoScanResult = { fresh: true, confirmationCount: best.count, confirmationSide: best.side };
+  // Strict gate: all four directional checks in a single calculation.
+  // Keep the existing liquidity/risk rules; FORMATIONS is never an input.
+  if (best.count !== 4 || !best.side || !Number.isFinite(liquidity) || liquidity < LIQ_THRESHOLD_HIGH) return result;
+  const closed = lastClosedCandle(candles);
+  if (!closed) return result;
+  const levels = buildLevelsLiquidityOnly({
+    candles: candles.slice(0, -1), tickSize: getTickSize(symbol),
+    zoneTicks: 2, side: best.side, signalTime: closed.time,
+  });
+  if (!levels || levels.side !== best.side || levels.tps?.length !== 3 ||
+      ![levels.entry, levels.sl, ...levels.tps].every(Number.isFinite)) return result;
+  return {
+    ...result, levels, signalCandleTime: closed.time,
+    autoReadyProof: { source: "AUTO_4_OF_4", symbol, tf, side: best.side, count: 4, candleTime: closed.time },
+  };
+}
+
+function hasStrictAutoReady(
+  row: Pick<Row, "symbol" | "tf" | "liquidity" | "confirmationCount" | "confirmationSide" | "levels" | "signalCandleTime" | "autoReadyProof">,
+  tf: Timeframe
+) {
+  const proof = row.autoReadyProof;
+  const step = TIMEFRAME_SECONDS[tf];
+  const closedTime = Number(proof?.candleTime);
+  const closedAge = Date.now() / 1000 - (closedTime + step);
+  return !!proof && Number.isFinite(closedAge) && closedAge >= 0 && closedAge <= 2 * step && proof.source === "AUTO_4_OF_4" && proof.count === 4 &&
+    proof.symbol === row.symbol && proof.tf === tf && row.tf === tf &&
+    row.confirmationCount === 4 && row.confirmationSide === proof.side &&
+    row.levels?.side === proof.side &&
+    Number.isFinite(Number(proof.candleTime)) && Number(proof.candleTime) === Number(row.signalCandleTime) &&
+    row.liquidity >= LIQ_THRESHOLD_HIGH;
+}
+
+
 function PocMiniScanner({
   state,
   confirmationCount,
@@ -2903,6 +3004,9 @@ export default function MarketScannerPage() {
                   signal: "NONE" as Signal,
                   confirmationCount: 0,
                   confirmationSide: null,
+                  autoScanAt: undefined,
+                  autoReadyProof: undefined,
+                  ...(row.tradeActive ? {} : { levels: undefined, side: undefined, signalCandleTime: undefined }),
                   higherTfSignal: "NONE" as Signal,
                 }
           )
@@ -2960,7 +3064,7 @@ const DRAW_TOOL_BUTTONS = [
         signalCandleTime: savedRow?.signalCandleTime,
         signalPattern: (savedRow?.signalPattern ?? "NONE") as CandlePattern,
         patternSignalMode: savedRow?.patternSignalMode as PatternSignalMode | undefined,
-confirmationCount: (savedRow?.confirmationCount ?? 0) as 0 | 1 | 2 | 3 | 4,
+confirmationCount: 0 as 0 | 1 | 2 | 3 | 4,
 higherTfSignal: (savedRow?.higherTfSignal ?? "NONE") as Signal,
       };
     });
@@ -2987,6 +3091,14 @@ higherTfSignal: (savedRow?.higherTfSignal ?? "NONE") as Signal,
   }
 });
 React.useEffect(() => {
+    if (scannerEnabled) return;
+    setRows((prev) => prev.map((row) => row.tradeActive ? row : ({
+      ...row, status: "CLOSE" as Status, confirmationCount: 0, confirmationSide: null,
+      autoScanAt: undefined, autoReadyProof: undefined, levels: undefined,
+      side: undefined, signalCandleTime: undefined,
+    })));
+  }, [scannerEnabled]);
+React.useEffect(() => {
     // Central AUTO SCANNER is the only source of Active/Closed trades.
     // Users only read these records; opening the UI never sends Telegram.
     let alive = true;
@@ -3003,10 +3115,12 @@ React.useEffect(() => {
           instrument: String(t.instrument), direction: t.side as Side, tf: t.tf,
           entry: Number(t.entry), sl: Number(t.sl), tp1: Number(t.tp1),
           tp2: Number(t.tp2), tp3: Number(t.tp3), status: String(t.status),
+          confirmation: confirmedAutoTrade(t) ? 4 : null,
           tp1Hit: !!t.tp1Hit, tp2Hit: !!t.tp2Hit,
         })));
         const activeBySymbol = new Map<string, any>();
         for (const t of activeJson.trades ?? []) {
+          if (t.status !== "ACTIVE") continue;
           // Active trades are tied to symbol, not to the currently selected chart TF.
           // Prefer the current-TF trade when several independent signals exist.
           const key = String(t.instrument).toUpperCase();
@@ -3015,18 +3129,35 @@ React.useEffect(() => {
         setRows(prev => prev.map(row => {
           const t = activeBySymbol.get(row.symbol.toUpperCase());
           if (!t) {
-            // No ACTIVE central trade. Keep the browser's 4/4 READY preview
-            // (zones + confirmations); only clear the ACTIVE lifecycle flag.
-            return {
-              ...row,
-              tradeActive: false,
-              tp1Hit: false,
-              tp2Hit: false,
-            };
+            // Keep a genuine local 4/4 READY preview, but never turn a
+            // closed (or stale cached) ACTIVE trade into a READY preview.
+            if (row.tradeActive) {
+              return {
+                ...row,
+                tradeActive: false,
+                levels: undefined,
+                side: undefined,
+                signalCandleTime: undefined,
+                hammerTime: undefined,
+                confirmationCount: 0,
+                confirmationSide: null,
+                autoScanAt: undefined,
+                autoReadyProof: undefined,
+                status: "CLOSE" as Status,
+                tp1Hit: false,
+                tp2Hit: false,
+              };
+            }
+            return { ...row, tradeActive: false, tp1Hit: false, tp2Hit: false };
+          }
+          if (!confirmedAutoTrade(t)) {
+            return { ...row, tradeActive: true, side: undefined, levels: undefined,
+              signalCandleTime: undefined, confirmationCount: (readTradeConfirmation(t) ?? 0) as Row["confirmationCount"],
+              confirmationSide: null, autoReadyProof: undefined, status: "CLOSE" as Status };
           }
           const entry=Number(t.entry), sl=Number(t.sl), tp1=Number(t.tp1), tp2=Number(t.tp2), tp3=Number(t.tp3);
           const pad=Math.max(getTickSize(row.symbol)*2,Math.abs(entry-sl)*0.04);
-          return {...row,tradeActive:true,side:t.side,signalCandleTime:(Math.floor(new Date(t.signalTime).getTime()/1000) as UTCTimestamp),confirmationCount:4,confirmationSide:t.side,status:"READY" as Status,levels:{side:t.side,entry,sl,tps:[tp1,tp2,tp3],rr:Number(t.rr),zones:[{label:"ENTRY",from:entry-pad,to:entry+pad},{label:"TP1",from:tp1-pad,to:tp1+pad},{label:"TP2",from:tp2-pad,to:tp2+pad},{label:"TP3",from:tp3-pad,to:tp3+pad},{label:"SL",from:sl-pad,to:sl+pad}]}};
+          return {...row,tradeActive:true,side:t.side,signalCandleTime:(Math.floor(new Date(t.signalTime).getTime()/1000) as UTCTimestamp),confirmationCount:4,confirmationSide:t.side,autoReadyProof:undefined,status:"READY" as Status,levels:{side:t.side,entry,sl,tps:[tp1,tp2,tp3],rr:Number(t.rr),zones:[{label:"ENTRY",from:entry-pad,to:entry+pad},{label:"TP1",from:tp1-pad,to:tp1+pad},{label:"TP2",from:tp2-pad,to:tp2+pad},{label:"TP3",from:tp3-pad,to:tp3+pad},{label:"SL",from:sl-pad,to:sl+pad}]}};
         }));
       } catch {}
     };
@@ -3287,7 +3418,8 @@ React.useEffect(() => {
         (r) =>
           r.status === "READY" &&
           r.confirmationSide === directionFilter &&
-          (r.confirmationCount ?? 0) === 4
+          (r.confirmationCount ?? 0) === 4 &&
+          (r.tradeActive ? !!r.levels : !!r.autoReadyProof && !!r.levels)
       );
     }
 
@@ -3517,6 +3649,7 @@ React.useEffect(() => {
         );
 
         const patchMap = new Map<string, Partial<Row>>();
+        const currentScanCandles = new Map(metrics.map((m) => [m.symbol, m.candles]));
 
         metrics.forEach((m, idx) => {
           const cs = m.candles ?? [];
@@ -3550,87 +3683,24 @@ const signal: Signal = supertrendEnabled
   const nextRows: Row[] = prev.map((r): Row => {
     const p = patchMap.get(r.symbol);
 
-    const nextLiquidity = p?.liquidity ?? r.liquidity;
-
-    let levels = r.levels;
-    let tradeActive = !!r.tradeActive;
-    let hammerTime = r.hammerTime;
-    let sideOut: Row["side"] = r.side;
-    let signalCandleTime = r.signalCandleTime;
-    let signalPattern = r.signalPattern ?? "NONE";
-    let patternSignalMode = r.patternSignalMode;
-    let tp1Hit = r.tp1Hit ?? false;
-    let tp2Hit = r.tp2Hit ?? false;
-    let openedTradeThisRefresh = false;
-    const cs = candlesCache.current.get(candleCacheKey(r.symbol, tf)) ?? [];
-    const tick = getTickSize(r.symbol);
-    // Faza 3.3: score informacyjny, bez zmiany 4/4 / READY / SL / TP.
-    const scoreSide: Side | null = r.confirmationSide ?? r.side ?? null;
+    const nextLiquidity = p?.liquidity ?? 0;
+    const cs = currentScanCandles.get(r.symbol) ?? [];
+    const tradeActive = !!r.tradeActive;
+    const evaluated = evaluateAutoScanner(r.symbol, tf, cs, nextLiquidity);
+    const levels = tradeActive ? r.levels : evaluated.levels;
+    const sideOut: Row["side"] = tradeActive ? r.side : evaluated.autoReadyProof?.side;
+    const signalCandleTime = tradeActive ? r.signalCandleTime : evaluated.signalCandleTime;
+    const hammerTime = tradeActive ? r.hammerTime : undefined;
+    const signalPattern = tradeActive ? r.signalPattern ?? "NONE" : "NONE";
+    const patternSignalMode = tradeActive ? r.patternSignalMode : undefined;
+    const tp1Hit = tradeActive && !!r.tp1Hit;
+    const tp2Hit = tradeActive && !!r.tp2Hit;
+    const autoReadyProof = tradeActive ? undefined : evaluated.autoReadyProof;
+    const setupReadyNow = !tradeActive && !!autoReadyProof && !!levels;
+    const scoreSide: Side | null = evaluated.confirmationSide ?? r.side ?? null;
     const sweepResult = scoreSide ? scoreLiquiditySweep(cs.map(c => ({
       time: Number(c.time), open: c.open, high: c.high, low: c.low, close: c.close
     })), scoreSide) : null;
-
-    const emaWmaDirection = getEmaWmaSignal(cs);
-    const supertrendDirection = getSupertrendSignal(
-      cs,
-      supertrendSettings.atrPeriod,
-      supertrendSettings.factor,
-      supertrendSettings.waitForClose
-    );
-
-    const adxDi = getAdxDiSignal(cs);
-
-    const best = getBestConfirmation({
-      candles: cs,
-      emaWmaSignal: emaWmaDirection,
-      adxDiSignal: adxDi.signal,
-    });
-
-    // GŁÓWNY FX SCANNER — niezależny od BB, Formacji i SuperTrend.
-    // READY = dokładnie 4/4:
-    // 1) EMA14/WMA40
-    // 2) ADX >= 22 + DI
-    // 3) Liquidity Sweep
-    // 4) Momentum
-    const classicReady = best.count === 4 && !!best.side;
-
-    const setupSide: Side | null = classicReady ? best.side : null;
-    const setupPattern: CandlePattern | "NONE" = "NONE";
-    const detectedPatternMode: PatternSignalMode | null = null;
-
-    // BUY/SELL dopiero gdy mamy komplet 4/4 ORAZ Setup Score >= 70%.
-    // Poniżej 70% pozostaje WAIT, nawet jeśli kierunek ma 4/4.
-    const setupReadyNow =
-      !!setupSide &&
-      classicReady &&
-      nextLiquidity >= LIQ_THRESHOLD_HIGH;
-
-    // 4/4 only prepares the setup. Draw zones as PREVIEW, but do not mark
-    // the trade active until the Railway worker confirms a CLOSED candle
-    // beyond ENTRY and returns it from /api/fx-scanner/trades.
-    if (!tradeActive) {
-      if (setupReadyNow && setupSide) {
-        const closed = lastClosedCandle(cs);
-        if (closed) {
-          const preview = buildLevelsLiquidityOnly({
-            candles: cs,
-            tickSize: tick,
-            zoneTicks: 2,
-            side: setupSide,
-            signalTime: closed.time,
-          });
-          if (preview) {
-            levels = preview;
-            sideOut = setupSide;
-            signalCandleTime = closed.time;
-          }
-        }
-      } else {
-        levels = undefined;
-        sideOut = undefined;
-        signalCandleTime = undefined;
-      }
-    }
 
     const wasOn = scannerPrevRef.current.get(r.symbol) ?? false;
     scannerPrevRef.current.set(r.symbol, setupReadyNow);
@@ -3664,7 +3734,7 @@ const signal: Signal = supertrendEnabled
       tradesMemoryRef.current.delete(tradeKey(r.symbol, tf));
     }
 
-    const rowStatus: Status = tradeActive || setupReadyNow ? "READY" : "CLOSE";
+    const rowStatus: Status = (tradeActive && r.confirmationCount === 4 && !!levels) || setupReadyNow ? "READY" : "CLOSE";
 
     return {
       ...r,
@@ -3683,8 +3753,10 @@ const signal: Signal = supertrendEnabled
       patternSignalMode,
       tp1Hit,
       tp2Hit,
-      confirmationCount: tradeActive ? 4 : best.count,
-      confirmationSide: tradeActive ? sideOut ?? null : best.side,
+      confirmationCount: tradeActive ? r.confirmationCount ?? 0 : evaluated.confirmationCount,
+      confirmationSide: tradeActive ? r.confirmationSide ?? null : evaluated.confirmationSide,
+      autoScanAt: evaluated.fresh ? Date.now() : undefined,
+      autoReadyProof,
       higherTfSignal: r.higherTfSignal ?? "NONE",
     };
   });
@@ -3712,6 +3784,11 @@ if (closedNow.length) {
       } catch (e: any) {
         if (!alive) return;
         setError(e?.message ?? "Błąd pobierania danych");
+        setRows((prev) => prev.map((row) => row.tradeActive ? row : ({
+          ...row, status: "CLOSE" as Status, liquidity: 0, confirmationCount: 0,
+          confirmationSide: null, autoScanAt: undefined, autoReadyProof: undefined,
+          levels: undefined, side: undefined, signalCandleTime: undefined,
+        })));
       } finally {
         if (!alive) return;
         setLoading(false);
@@ -4111,27 +4188,74 @@ if (closedNow.length) {
     return next;
   }, [renkoSource, tf, selectedCandles, renkoHistory, liveCandle, selected.symbol, source]);
 
-  const previewMatchesChart = !!previewTrade && previewTrade.instrument.toUpperCase() === selected?.symbol?.toUpperCase() && (!previewTrade.tf || previewTrade.tf.toUpperCase() === tf);
-  const previewRisk = previewTrade ? Math.abs(previewTrade.entry - previewTrade.sl) : 0;
-  const previewLevels: Levels | undefined = previewMatchesChart && previewTrade ? {
-    side: previewTrade.direction,
-    entry: previewTrade.entry,
-    sl: previewTrade.sl,
-    tps: [previewTrade.tp1, previewTrade.tp2, previewTrade.tp3],
-    rr: previewRisk > 0 ? Math.abs(previewTrade.tp3 - previewTrade.entry) / previewRisk : 0,
-    zones: [],
-  } : undefined;
-  const highlightTime: UTCTimestamp | null = selected.tradeActive ? selected.hammerTime ?? null : null;
-  const hasTrade =
+  const selectedLiveForScanRef = React.useRef<Candle | null>(null);
+  selectedLiveForScanRef.current = liveCandle;
+  const selectedLiveBucket = liveCandle?.time;
+  const selectedIsLive = masterHealthLoaded && masterLiveSymbols.has(selected.symbol.toUpperCase());
+  const selectedScanRecent = !!selected.autoScanAt &&
+    Date.now() - selected.autoScanAt <= AUTO_SCAN_PROOF_TTL_MS;
+
+  // Same 4/4 calculation for the selected chart, updated on a new candle
+  // rather than waiting five minutes or recalculating on every live tick.
+  const selectedAutoResult = React.useMemo<AutoScanResult | undefined>(() => {
+    if (!scannerEnabled || selected.tradeActive || !selectedIsLive || !selectedScanRecent || selected.tf !== tf) return undefined;
+    const input = selectedCandles.slice(-300);
+    const live = selectedLiveForScanRef.current;
+    const last = input[input.length - 1];
+    if (live && (!last || Number(live.time) > Number(last.time))) input.push(live);
+    else if (live && last && Number(live.time) === Number(last.time)) input[input.length - 1] = live;
+    return evaluateAutoScanner(selected.symbol, tf, input.slice(-300), selected.liquidity);
+  }, [scannerEnabled, selected.tradeActive, selectedIsLive, selectedScanRecent, selected.tf, selected.symbol, tf, selectedCandles, selectedLiveBucket, selected.liquidity]);
+
+  const selectedAutoRow: Row = selectedAutoResult ? {
+    ...selected, ...selectedAutoResult,
+    levels: selectedAutoResult.levels,
+    signalCandleTime: selectedAutoResult.signalCandleTime,
+    autoReadyProof: selectedAutoResult.autoReadyProof,
+    status: selectedAutoResult.autoReadyProof && selectedAutoResult.levels ? "READY" : "CLOSE",
+    side: selectedAutoResult.autoReadyProof?.side,
+  } : selected;
+  const currentAutoReady = !selected.tradeActive && !!selectedAutoResult?.autoReadyProof &&
+    scannerEnabled && selectedIsLive && selectedScanRecent &&
+    hasStrictAutoReady(selectedAutoRow, tf);
+
+  const activePreviewTrade = activeTrades.find((t) =>
+    t.id === previewTrade?.id &&
+    confirmedAutoTrade(t) &&
+    t.instrument.toUpperCase() === selected.symbol.toUpperCase() &&
+    (!t.tf || t.tf.toUpperCase() === tf)
+  );
+  const previewLevels = React.useMemo<Levels | undefined>(() => {
+    if (!activePreviewTrade) return undefined;
+    const t = activePreviewTrade;
+    const risk = Math.abs(t.entry - t.sl);
+    if (!Number.isFinite(risk)) return undefined;
+    return {
+      side: t.direction, entry: t.entry, sl: t.sl,
+      tps: [t.tp1, t.tp2, t.tp3],
+      rr: risk > 0 ? Math.abs(t.tp3 - t.entry) / risk : 0,
+      zones: [],
+    };
+  }, [activePreviewTrade]);
+  const hasConfirmedActiveTrade =
+    !!selected.tradeActive &&
     !!selected.levels &&
-    (
-      !!selected.tradeActive ||
-      (
-        (selected.confirmationCount ?? 0) === 4 &&
-        !!selected.confirmationSide &&
-        selected.liquidity >= LIQ_THRESHOLD_HIGH
-      )
+    activeTrades.some((t) =>
+      confirmedAutoTrade(t) &&
+      t.instrument.toUpperCase() === selected.symbol.toUpperCase() &&
+      t.direction === selected.side &&
+      t.entry === selected.levels?.entry &&
+      t.sl === selected.levels?.sl
     );
+  // This is the single source of levels sent to the chart. The gate never
+  // authorizes a new zone on FORMATIONS, stale data, or fewer than four checks.
+  const scannerChartLevels = previewLevels ??
+    (hasConfirmedActiveTrade ? selected.levels : currentAutoReady ? selectedAutoResult?.levels : undefined);
+  const displayConfirmationCount = (hasConfirmedActiveTrade || previewLevels) ? 4 :
+    selected.tradeActive ? 0 : selectedAutoResult?.confirmationCount ?? 0;
+  const displayConfirmationSide = (hasConfirmedActiveTrade || previewLevels)
+    ? scannerChartLevels?.side ?? null : selectedAutoResult?.confirmationSide ?? null;
+  const highlightTime: UTCTimestamp | null = hasConfirmedActiveTrade ? selected.hammerTime ?? null : null;
 
   const exportClosedTradesToXlsx = React.useCallback(() => {
     if (!closedTrades.length) return;
@@ -4687,16 +4811,26 @@ if (closedNow.length) {
             )}
 
             <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-sky-300/10 bg-[#061c37]/35 [scrollbar-width:thin]">
-              {filteredRows.map((r) => {
+              {filteredRows.map((baseRow) => {
+                const r = baseRow.symbol === selected.symbol && !baseRow.tradeActive
+                  ? { ...selectedAutoRow,
+                      confirmationCount: selectedAutoResult?.confirmationCount ?? 0,
+                      confirmationSide: selectedAutoResult?.confirmationSide ?? null,
+                      status: currentAutoReady ? "READY" as Status : "CLOSE" as Status }
+                  : baseRow;
                 const active = r.symbol === selectedSymbol;
                 const isOffline = masterHealthLoaded && !masterLiveSymbols.has(r.symbol.toUpperCase());
                 // BUY/SELL = komplet 4/4 + Setup Score minimum 70%.
                 // 4/4 przy wyniku poniżej 70% nadal pokazuje WAIT.
                 const scannerOn =
                   !isOffline &&
-                  (r.confirmationCount ?? 0) === 4 &&
-                  !!r.confirmationSide &&
-                  r.liquidity >= LIQ_THRESHOLD_HIGH;
+                  (r.tradeActive
+                    ? r.confirmationCount === 4 && !!r.levels && r.status === "READY" &&
+                      activeTrades.some((t) => confirmedAutoTrade(t) && t.instrument.toUpperCase() === r.symbol.toUpperCase() &&
+                        t.direction === r.side && t.entry === r.levels?.entry && t.sl === r.levels?.sl)
+                    : scannerEnabled && r.status === "READY" && !!r.autoScanAt &&
+                      Date.now() - r.autoScanAt <= AUTO_SCAN_PROOF_TTL_MS &&
+                      hasStrictAutoReady(r, tf));
                 const waitLiquidity =
                   !isOffline &&
                   (r.confirmationCount ?? 0) === 4 &&
@@ -5346,8 +5480,8 @@ if (closedNow.length) {
                       <PocMiniScanner
                         compact
                         state={pocScanner}
-                        confirmationCount={selected.confirmationCount ?? 0}
-                        confirmationSide={selected.confirmationSide ?? null}
+                        confirmationCount={displayConfirmationCount}
+                        confirmationSide={displayConfirmationSide}
                         liquidity={selected.liquidity}
                       />
                     </div>
@@ -5495,7 +5629,7 @@ if (closedNow.length) {
                 )}>
                   <LiquidityBar value={selected.liquidity} />
                   <SignalDot s={selected.signal} />
-                  <ConfirmationBadge count={selected.confirmationCount ?? 0} side={selected.confirmationSide ?? null} />
+                  <ConfirmationBadge count={displayConfirmationCount} side={displayConfirmationSide} />
                 </div>
               </div>
 
@@ -5549,8 +5683,8 @@ if (closedNow.length) {
                   renko={renko}
                   renkoCandles={effectiveRenkoCandles as any}
                   renkoBoxSize={renkoBoxSize > 0 ? renkoBoxSize : undefined}
-                  showTradeLines={!!previewLevels || hasTrade}
-                  levels={previewLevels ?? (hasTrade ? selected.levels : undefined)}
+                  showTradeLines={!!scannerChartLevels}
+                  levels={scannerChartLevels}
                   highlightTime={highlightTime}
                   activeDrawTool={activeDrawTool}
                   onDrawToolChange={setActiveDrawTool}
@@ -5582,8 +5716,8 @@ if (closedNow.length) {
               <div className={cn("mt-1 w-full min-w-0 lg:hidden", landscapeFullscreen && "hidden")}>
                 <PocMiniScanner
                   state={pocScanner}
-                  confirmationCount={selected.confirmationCount ?? 0}
-                  confirmationSide={selected.confirmationSide ?? null}
+                  confirmationCount={displayConfirmationCount}
+                  confirmationSide={displayConfirmationSide}
                   liquidity={selected.liquidity}
                 />
               </div>
@@ -5616,8 +5750,8 @@ if (closedNow.length) {
                           <td className="px-2 py-2">{formatTradePrice(t.instrument,t.tp1)}</td>
                           <td className="px-2 py-2">{formatTradePrice(t.instrument,t.tp2)}</td>
                           <td className="px-2 py-2">{formatTradePrice(t.instrument,t.tp3)}</td>
-                          <td className="px-2 py-2"><span className="rounded-full bg-cyan-500/15 px-2 py-1 font-bold text-cyan-200">{t.tp2Hit ? 'TP2 HIT' : t.tp1Hit ? 'TP1 HIT' : 'OPEN'}</span></td>
-                          <td className="px-2 py-2"><button type="button" onClick={() => openTradePreview(t)} title={`Pokaż ${t.instrument} na wykresie`} aria-label={`Podgląd transakcji ${t.instrument}`} className="inline-flex h-7 w-8 items-center justify-center rounded-lg border border-cyan-400/35 bg-cyan-500/10 text-cyan-200 transition hover:bg-cyan-500/25 hover:text-white"><Eye size={15} /></button></td>
+                          <td className="px-2 py-2"><span className="rounded-full bg-cyan-500/15 px-2 py-1 font-bold text-cyan-200">{t.tp2Hit ? 'TP2 HIT' : t.tp1Hit ? 'TP1 HIT' : 'OPEN'}</span>{!confirmedAutoTrade(t) && <span className="ml-1 text-[10px] font-semibold text-amber-300" title="Brak potwierdzonego 4/4 w danych API. Strefy są zablokowane.">BRAK 4/4</span>}</td>
+                          <td className="px-2 py-2"><button type="button" disabled={!confirmedAutoTrade(t)} onClick={() => openTradePreview(t)} title={confirmedAutoTrade(t) ? `Pokaż ${t.instrument} na wykresie` : "Brak potwierdzonego 4/4 w API"} aria-label={`Podgląd transakcji ${t.instrument}`} className="inline-flex h-7 w-8 items-center justify-center rounded-lg border border-cyan-400/35 bg-cyan-500/10 text-cyan-200 transition hover:bg-cyan-500/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"><Eye size={15} /></button></td>
                         </tr>) : <tr><td colSpan={10} className="px-3 py-6 text-center text-sky-100/45">Brak aktywnych transakcji</td></tr>}
                       </tbody>
                     </table>

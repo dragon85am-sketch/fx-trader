@@ -495,14 +495,23 @@ function autoRenkoBoxSize(safeRaw: CandlestickData[]) {
   return Math.max(Math.abs(lastClose) * 0.0001, 1e-8);
 }
 
+// Keep original market timestamps separate from chart timestamps. Multiple
+// bricks from one source candle need unique display times, but share its origin.
+type FormationDisplayBar = CandlestickData & {
+  renkoSourceTime?: number;
+  renkoCoverageStart?: number;
+  renkoForming?: boolean;
+};
+
 function toRenkoCandles(safeRaw: CandlestickData[], boxSize: number): CandlestickData[] {
   if (!safeRaw.length) return [];
 
   const box = Math.max(Number(boxSize) || 0, 0);
   if (!box || !Number.isFinite(box)) return safeRaw;
 
-  const out: CandlestickData[] = [];
+  const out: FormationDisplayBar[] = [];
   const first = safeRaw[0] as any;
+  const coverageStart = Number(first.time);
   let lastClose = Number(first.close);
   let lastBrickTime = Number(first.time) || Math.floor(Date.now() / 1000);
 
@@ -523,14 +532,14 @@ function toRenkoCandles(safeRaw: CandlestickData[], boxSize: number): Candlestic
     while (price >= lastClose + box) {
       const open = lastClose;
       const close = lastClose + box;
-      out.push({ time: brickTime(sourceTime), open, high: close, low: open, close });
+      out.push({ time: brickTime(sourceTime), open, high: close, low: open, close, renkoSourceTime: sourceTime, renkoCoverageStart: coverageStart, renkoForming: false });
       lastClose = close;
     }
 
     while (price <= lastClose - box) {
       const open = lastClose;
       const close = lastClose - box;
-      out.push({ time: brickTime(sourceTime), open, high: open, low: close, close });
+      out.push({ time: brickTime(sourceTime), open, high: open, low: close, close, renkoSourceTime: sourceTime, renkoCoverageStart: coverageStart, renkoForming: false });
       lastClose = close;
     }
   }
@@ -551,6 +560,9 @@ function toRenkoCandles(safeRaw: CandlestickData[], boxSize: number): Candlestic
         high: Math.max(lastClose, livePrice),
         low: Math.min(lastClose, livePrice),
         close: livePrice,
+        renkoSourceTime: liveTime,
+        renkoCoverageStart: coverageStart,
+        renkoForming: true,
       });
     }
   }
@@ -563,6 +575,9 @@ function toRenkoCandles(safeRaw: CandlestickData[], boxSize: number): Candlestic
       high: p,
       low: p,
       close: p,
+      renkoSourceTime: Number(live?.time),
+      renkoCoverageStart: coverageStart,
+      renkoForming: true,
     });
   }
 
@@ -715,9 +730,36 @@ type CandlePattern = {
   price: number;
 };
 
+const FORMATION_EMA_PERIOD = 200;
+
+// Use only completed market candles, not synthetic HA/Renko prices.
+const FORMATION_TF_SECONDS: Record<string, number> = {
+  M1: 60, M5: 300, M15: 900, M30: 1800, H1: 3600, H4: 14400, D1: 86400,
+};
+
+function closedFormationCandles(source: CandlestickData[], tf?: string): CandlestickData[] {
+  if (!source.length) return source;
+  const seconds = FORMATION_TF_SECONDS[(tf ?? "").toUpperCase()];
+  const lastTime = Number(source[source.length - 1].time);
+  // Unknown timeframe: wait for the next bar rather than accepting a live bar.
+  if (!seconds || !Number.isFinite(lastTime) || lastTime + seconds > Date.now() / 1000) {
+    return source.slice(0, -1);
+  }
+  return source;
+}
+
 function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
   const out: CandlePattern[] = [];
-  if (candles.length < 30) return out;
+  if (candles.length < FORMATION_EMA_PERIOD) return out;
+
+  // Same EMA formula as the chart, but always based on raw OHLC closes.
+  // Compare each historical signal with its own EMA value, never today's EMA.
+  const ema200 = calcEMA(candles.map((c) => toNum(c.close)), FORMATION_EMA_PERIOD);
+  const passesEmaFilter = (i: number, side: "BUY" | "SELL") => {
+    if (i < FORMATION_EMA_PERIOD - 1 || !Number.isFinite(ema200[i])) return false;
+    const close = toNum(candles[i].close);
+    return side === "BUY" ? close > ema200[i] : close < ema200[i];
+  };
 
   const n = (v: any) => toNum(v);
   const body = (c: any) => Math.abs(n(c.close) - n(c.open));
@@ -834,8 +876,10 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
         bodyRatio >= MIN_BODY_RATIO &&
         n(c.close) > hh;
 
-      if (breakout) {
-        push(c, "BUY", "BUY");
+      if (breakout && i >= hlIdx + SWING) {
+        // A qualifying breakout is consumed even if EMA rejects it.
+        // Do not turn a rejected breakout into a delayed signal later.
+        if (passesEmaFilter(i, "BUY")) push(c, "BUY", "BUY");
         break;
       }
     }
@@ -886,8 +930,8 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
         bodyRatio >= MIN_BODY_RATIO &&
         n(c.close) < ll;
 
-      if (breakout) {
-        push(c, "SELL", "SELL");
+      if (breakout && i >= lhIdx + SWING) {
+        if (passesEmaFilter(i, "SELL")) push(c, "SELL", "SELL");
         break;
       }
     }
@@ -907,83 +951,99 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
 }
 
 /* =========================
-   RENKO FORMATIONS
-   BUY  = minimum 2 czerwone cegły -> minimum 2 zielone cegły
-   SELL = minimum 2 zielone cegły -> minimum 2 czerwone cegły
-
-   Sygnałem jest DRUGA cegła potwierdzająca zmianę kierunku.
-   To właśnie ona jest zaznaczana na żółto.
+   ONE FORMATION PRESENTATION FOR ALL THREE CHART TYPES
+   Exact OHLC identity for Candles/HA; source-time projection for Renko.
 ========================= */
-function detectRenkoPatterns(candles: CandlestickData[]): CandlePattern[] {
-  const out: CandlePattern[] = [];
-  if (candles.length < 4) return out;
+type FormationPlacement = { signal: CandlePattern; bar: CandlestickData };
 
-  const n = (v: any) => toNum(v);
-  const bull = (c: any) => n(c.close) > n(c.open);
-  const bear = (c: any) => n(c.close) < n(c.open);
-
-  for (let i = 3; i < candles.length; i++) {
-    const a: any = candles[i - 3];
-    const b: any = candles[i - 2];
-    const c: any = candles[i - 1];
-    const d: any = candles[i];
-
-    // BUY: dwie czerwone cegły korekty + dwie zielone cegły potwierdzenia.
-    if (bear(a) && bear(b) && bull(c) && bull(d)) {
-      out.push({
-        time: d.time as UTCTimestamp,
-        label: "BUY",
-        side: "BUY",
-        price: n(d.low),
-      });
-      continue;
+function projectFormationSignals(
+  candles: CandlestickData[],
+  signals: CandlePattern[],
+  renko: boolean,
+  tf?: string
+): FormationPlacement[] {
+  if (!candles.length || !signals.length) return [];
+  const out: FormationPlacement[] = [];
+  if (!renko) {
+    for (const signal of signals) {
+      const target = Number(signal.time);
+      let lo = 0;
+      let hi = candles.length;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (Number(candles[mid].time) < target) lo = mid + 1;
+        else hi = mid;
+      }
+      const bar = candles[lo];
+      if (bar && Number(bar.time) === target) out.push({ signal, bar });
     }
-
-    // SELL: dwie zielone cegły wzrostowe + dwie czerwone cegły potwierdzenia.
-    if (bull(a) && bull(b) && bear(c) && bear(d)) {
-      out.push({
-        time: d.time as UTCTimestamp,
-        label: "SELL",
-        side: "SELL",
-        price: n(d.low),
-      });
-    }
+    return out;
   }
 
-  const unique = Array.from(
-    new Map(
-      out.map((p) => [
-        `${Number(p.time)}-${p.side}`,
-        p,
-      ])
-    ).values()
-  ).sort((a, b) => Number(a.time) - Number(b.time));
+  const bars = candles as FormationDisplayBar[];
+  const sourceTime = (b: FormationDisplayBar) => Number(b.renkoSourceTime ?? b.time);
+  const coverageStart = Number(bars[0].renkoCoverageStart ?? sourceTime(bars[0]));
+  const seconds = FORMATION_TF_SECONDS[(tf ?? "").toUpperCase()] ?? 1;
+  const completed = bars.filter((b) => !b.renkoForming);
 
-  return unique.slice(-40);
+  for (const signal of signals) {
+    const from = Number(signal.time);
+    const end = from + seconds;
+    // Do not collapse signals from unavailable history onto the first brick.
+    if (!Number.isFinite(from) || end <= coverageStart) continue;
+
+    // Last completed Renko brick generated before the signal candle closed.
+    // Prefer the final brick of that same candle; if no brick formed there,
+    // use the most recent prior completed brick (not a future brick).
+    let lo = 0;
+    let hi = completed.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (sourceTime(completed[mid]) < end) lo = mid + 1;
+      else hi = mid;
+    }
+    let bar: FormationDisplayBar | undefined = lo > 0 ? completed[lo - 1] : undefined;
+    if (!bar) {
+      // If no complete brick exists yet, an available brick of the signal
+      // interval can still show the confirmed label. Never invent a brick.
+      bar = bars.find((b) => sourceTime(b) >= from && sourceTime(b) < end);
+    }
+    if (bar) out.push({ signal, bar });
+  }
+
+  return out;
 }
 
-/* =========================
-   RENKO PATTERN HIGHLIGHT
-========================= */
-function highlightRenkoPatternBricks(candles: CandlestickData[]) {
-  if (!candles.length) return candles;
-
-  const signals = detectRenkoPatterns(candles);
-  if (!signals.length) return candles;
-
-  const signalTimes = new Set(signals.map((s) => Number(s.time)));
-
-  return candles.map((c) => {
-    if (!signalTimes.has(Number(c.time))) return c;
-
-    return {
-      ...c,
-      color: "#facc15",
-      borderColor: "#fde047",
-      wickColor: "#facc15",
-    } as CandlestickData;
-  });
+function formationTimes(placements: FormationPlacement[]) {
+  return new Set(placements.map(({ bar }) => Number(bar.time)));
 }
+
+function paintFormationBar(c: CandlestickData, signalTimes: Set<number>): CandlestickData {
+  if (!signalTimes.has(Number(c.time))) return c;
+  return {
+    ...c,
+    color: "#facc15",
+    borderColor: "#fde047",
+    wickColor: "#facc15",
+  } as CandlestickData;
+}
+
+function paintFormationBars(candles: CandlestickData[], signalTimes: Set<number>) {
+  if (!signalTimes.size) return candles;
+  return candles.map((c) => paintFormationBar(c, signalTimes));
+}
+
+function historicalFormationPaintChanged(previous: Set<number>, next: Set<number>, updateFrom: number) {
+  for (const t of previous) if (t < updateFrom && !next.has(t)) return true;
+  for (const t of next) if (t < updateFrom && !previous.has(t)) return true;
+  return false;
+}
+
+// Same history limits as the page: do not discard thousands of M5/M15
+// candles on the first new live bar and recalculate EMA/formations differently.
+const LIVE_CHART_HISTORY_LIMIT: Record<string, number> = {
+  M1: 10080, M5: 8640, M15: 2880, M30: 1440, H1: 720, H4: 180, D1: 300,
+};
 
 /* =========================
    TRADE HELPERS
@@ -1230,6 +1290,27 @@ externalCrosshairTime,
   const latestLiveRef = React.useRef<CandlestickData | null>(null);
   const latestLiveKeyRef = React.useRef<string>("");
   const displayCacheRef = React.useRef<CandlestickData[]>([]);
+  const formationCacheRef = React.useRef<{
+    candles: CandlestickData[];
+    signals: CandlePattern[];
+    key: string;
+  } | null>(null);
+  const formationTimesRef = React.useRef<Set<number>>(new Set());
+  const formationPlacementsRef = React.useRef<FormationPlacement[]>([]);
+
+  const getFormationSignals = React.useCallback((raw: CandlestickData[]) => {
+    const closed = closedFormationCandles(raw, tf);
+    const key = `${symbol}|${tf ?? ""}`;
+    const cache = formationCacheRef.current;
+    // Live updates replace the forming bar; reuse the closed-candle result.
+    // Identity comparison also invalidates the cache after a history correction.
+    if (cache && cache.key === key && cache.candles.length === closed.length &&
+        cache.candles.every((c, i) => c === closed[i])) return cache.signals;
+    const signals = detectCandlePatterns(closed);
+    formationCacheRef.current = { candles: closed, signals, key };
+    return signals;
+  }, [symbol, tf]);
+
 
   // Read the actual rendered series (including live updates), not the raw OHLC
   // cache: Renko may have multiple bricks per source time, and the series can
@@ -1515,43 +1596,35 @@ externalCrosshairTime,
       y: number;
       label: string;
       side: "BUY" | "SELL" | "NEUTRAL";
+      signalTime: number;
     }>;
 
     const chart = chartRef.current;
     const candleSeries = candleSeriesRef.current;
-    const safe = displayCacheRef.current;
-    if (!chart || !candleSeries || !safe?.length) return [];
+    if (!chart || !candleSeries || !displayCacheRef.current.length) return [];
 
     try {
-      // One canonical OHLC signal stream for Candles, HA and Renko.
-      const source = rawCacheRef.current;
-      if (!source.length) return [];
-      const detectedPatterns = detectCandlePatterns(source);
-
-      return detectedPatterns.flatMap((p, idx) => {
-        // Renko has a sparse timeline: attach the same OHLC signal to the
-        // closest displayed brick, without recalculating the signal itself.
-        const nearest = renko
-          ? safe.reduce((best, c) =>
-              Math.abs(Number(c.time) - Number(p.time)) < Math.abs(Number(best.time) - Number(p.time)) ? c : best,
-              safe[0])
-          : null;
-        const x = chart.timeScale().timeToCoordinate((nearest?.time ?? p.time) as any);
-        const labelPrice = p.price;
-
+      // Exactly the same projection that colored the rendered bars.
+      // No separate detection/nearest-time decision during React render.
+      const stacks = new Map<string, number>();
+      return formationPlacementsRef.current.flatMap(({ signal: p, bar }) => {
+        const x = chart.timeScale().timeToCoordinate(bar.time as any);
+        const labelPrice = p.side === "SELL" ? toNum(bar.high) : toNum(bar.low);
         const y0 = candleSeries.priceToCoordinate(labelPrice);
         if (x == null || y0 == null) return [];
 
-        const y = renko
-          ? Number(y0) + 12
-          : Number(y0) + (p.side === "SELL" ? -26 : 14);
+        const stackKey = `${Number(bar.time)}|${p.side}`;
+        const stack = stacks.get(stackKey) ?? 0;
+        stacks.set(stackKey, stack + 1);
+        const y = Number(y0) + (p.side === "SELL" ? -26 - stack * 15 : 14 + stack * 15);
 
         return [{
-          key: `${Number(p.time)}-${p.label}-${idx}`,
+          key: `${Number(p.time)}-${p.side}`,
           x: Number(x),
           y,
           label: p.label,
           side: p.side,
+          signalTime: Number(p.time),
         }];
       });
     } catch {
@@ -1559,147 +1632,9 @@ externalCrosshairTime,
     }
   }, [patternsEnabled, overlayTick, candles, heikinAshi, renko]);
 
-  // ============================================================
-  // AUTO STREFY DLA NOWEJ LOGIKI HH/HL / LL/LH
-  //
-  // Jeżeli główny skaner nie przekazał aktywnych `levels`,
-  // a FORMATIONS wykryje świeży BUY/SELL, MarketChart sam wyznaczy:
-  // ENTRY, SL, TP1 = 1R, TP2 = 2R, TP3 = 3R.
-  //
-  // BUY: SL pod ostatnim lokalnym HL / dołkiem przed wybiciem.
-  // SELL: SL nad ostatnim lokalnym LH / szczytem przed wybiciem.
-  // ============================================================
-  const patternTradeLevels = React.useMemo<Levels | undefined>(() => {
-    if (!patternsEnabled) return undefined;
-
-    const safe = rawCacheRef.current;
-    if (!safe?.length) return undefined;
-
-    const signals = detectCandlePatterns(safe);
-    const latest = signals[signals.length - 1];
-    if (!latest) return undefined;
-
-    const signalIdx = safe.findIndex(
-      (c) => Number(c.time) === Number(latest.time)
-    );
-    if (signalIdx < 0) return undefined;
-
-    // Nie pokazujemy starych, historycznych stref jako aktywnego setupu.
-    // Sygnał musi należeć do 4 najnowszych świec.
-    if (signalIdx < safe.length - 4) return undefined;
-
-    const signal = safe[signalIdx] as any;
-    const entry = toNum(signal.close);
-    if (!Number.isFinite(entry) || entry <= 0) return undefined;
-
-    const lookbackFrom = Math.max(0, signalIdx - 12);
-    const beforeSignal = safe.slice(lookbackFrom, signalIdx + 1) as any[];
-    if (!beforeSignal.length) return undefined;
-
-    const atr = calcATR14Simple(safe.slice(Math.max(0, signalIdx - 30), signalIdx + 1));
-    const fallbackBuffer = Math.max(entry * 0.0005, atr * 0.12);
-
-    if (latest.side === "BUY") {
-      // HL / najniższy lokalny dołek korekty przed breakoutem.
-      const structureLow = Math.min(
-        ...beforeSignal
-          .slice(0, -1)
-          .map((c) => toNum(c.low))
-          .filter(Number.isFinite)
-      );
-
-      if (!Number.isFinite(structureLow)) return undefined;
-
-      const sl = structureLow - fallbackBuffer;
-      const risk = entry - sl;
-      if (!Number.isFinite(risk) || risk <= 0) return undefined;
-
-      const tp1 = entry + risk;
-      const tp2 = entry + risk * 2;
-      const tp3 = entry + risk * 3;
-      const entryPad = Math.max(risk * 0.05, atr * 0.05, entry * 0.00008);
-
-      return {
-        side: "BUY",
-        entry,
-        sl,
-        tps: [tp1, tp2, tp3],
-        rr: 3,
-        zones: [
-          { label: "ENTRY", from: entry - entryPad, to: entry + entryPad },
-          { label: "SL", from: sl - entryPad, to: sl + entryPad },
-          { label: "TP1", from: tp1 - entryPad, to: tp1 + entryPad },
-          { label: "TP2", from: tp2 - entryPad, to: tp2 + entryPad },
-          { label: "TP3", from: tp3 - entryPad, to: tp3 + entryPad },
-        ],
-      };
-    }
-
-    if (latest.side === "SELL") {
-      // LH / najwyższy lokalny szczyt korekty przed breakoutem.
-      const structureHigh = Math.max(
-        ...beforeSignal
-          .slice(0, -1)
-          .map((c) => toNum(c.high))
-          .filter(Number.isFinite)
-      );
-
-      if (!Number.isFinite(structureHigh)) return undefined;
-
-      const sl = structureHigh + fallbackBuffer;
-      const risk = sl - entry;
-      if (!Number.isFinite(risk) || risk <= 0) return undefined;
-
-      const tp1 = entry - risk;
-      const tp2 = entry - risk * 2;
-      const tp3 = entry - risk * 3;
-      const entryPad = Math.max(risk * 0.05, atr * 0.05, entry * 0.00008);
-
-      return {
-        side: "SELL",
-        entry,
-        sl,
-        tps: [tp1, tp2, tp3],
-        rr: 3,
-        zones: [
-          { label: "ENTRY", from: entry - entryPad, to: entry + entryPad },
-          { label: "SL", from: sl - entryPad, to: sl + entryPad },
-          { label: "TP1", from: tp1 - entryPad, to: tp1 + entryPad },
-          { label: "TP2", from: tp2 - entryPad, to: tp2 + entryPad },
-          { label: "TP3", from: tp3 - entryPad, to: tp3 + entryPad },
-        ],
-      };
-    }
-
-    return undefined;
-  }, [patternsEnabled, overlayTick, candles, heikinAshi, renko]);
-
-  // Czas świecy sygnałowej dla automatycznych stref FORMATION.
-  // Dzięki temu strefy zaczynają się dokładnie przy świecy breakout,
-  // zamiast od lewej krawędzi całego wykresu.
-  const patternTradeSignalTime = React.useMemo<UTCTimestamp | null>(() => {
-    if (!patternsEnabled) return null;
-
-    const safe = rawCacheRef.current;
-    if (!safe?.length) return null;
-
-    const signals = detectCandlePatterns(safe);
-    const latest = signals[signals.length - 1];
-    if (!latest) return null;
-
-    const signalIdx = safe.findIndex(
-      (c) => Number(c.time) === Number(latest.time)
-    );
-
-    // Ta sama zasada co dla patternTradeLevels: tylko świeży sygnał.
-    if (signalIdx < 0 || signalIdx < safe.length - 4) return null;
-
-    return latest.time as UTCTimestamp;
-  }, [patternsEnabled, overlayTick, candles, heikinAshi, renko]);
-
-  // Priorytet ma setup przesłany z głównego skanera.
-  // Jeśli go nie ma, używamy stref z HH/HL / LL/LH breakout.
-  const activeLevels = showTradeLines && levels ? levels : patternTradeLevels;
+  // FORMATIONS is a visual overlay only. Automatic order zones are supplied
+  // exclusively by the parent AUTO SCANNER (4/4 READY or central ACTIVE).
+  const activeLevels = showTradeLines && levels ? levels : undefined;
   const activeShowTradeLines = !!activeLevels;
 
   const bbFillOverlay = React.useMemo(() => {
@@ -2732,6 +2667,9 @@ kineticScroll: {
       setZoneLabels([]);
 
       rawCacheRef.current = [];
+      formationCacheRef.current = null;
+      formationTimesRef.current = new Set();
+      formationPlacementsRef.current = [];
       displayCacheRef.current = [];
       lastBarTimeRef.current = null;
       seriesKeyRef.current = "";
@@ -2790,6 +2728,8 @@ kineticScroll: {
       setOverlayLines([]);
       setZoneLabels([]);
       displayCacheRef.current = [];
+      formationPlacementsRef.current = [];
+      formationTimesRef.current = new Set();
       setFreezeDebug({
         frozen: false,
         entry: null,
@@ -2843,10 +2783,13 @@ kineticScroll: {
         : null;
     } catch {}
 
-    const chartData =
-      renko && patternsEnabled
-        ? highlightRenkoPatternBricks(safeForChart)
-        : safeForChart;
+    const placements = patternsEnabled
+      ? projectFormationSignals(safeForChart, getFormationSignals(safeRaw), renko, tf)
+      : [];
+    const signalTimes = formationTimes(placements);
+    formationPlacementsRef.current = placements;
+    formationTimesRef.current = signalTimes;
+    const chartData = paintFormationBars(safeForChart, signalTimes);
 
     const ts: any = chart.timeScale();
     const modeNow = renko ? "RENKO" : heikinAshi ? "HA" : "CANDLES";
@@ -2919,26 +2862,11 @@ kineticScroll: {
       const lastClosedIdx = Math.max(0, safeForChart.length - 2);
       let anchorIdx = lastClosedIdx;
 
-      if (showTradeLines && levels) {
-        // GŁÓWNY SKANER:
-        // page.tsx przekazuje highlightTime z pattern/hammer candle.
-        // Sygnał wejścia jest następną zamkniętą świecą, dlatego
-        // przesuwamy kotwicę o 1 świecę do przodu.
-        if (highlightTime != null) {
-          const patternIdx = findNearestIndexByTime(safeForChart, highlightTime);
-          if (patternIdx >= 0) {
-            anchorIdx = Math.min(patternIdx + 1, lastClosedIdx);
-          }
-        }
-      } else if (patternTradeSignalTime != null) {
-        // FORMACJE HH/HL / LL/LH:
-        // tutaj latest.time jest już świecą breakout = świecą sygnałową.
-        const formationSignalIdx = findNearestIndexByTime(
-          safeForChart,
-          patternTradeSignalTime
-        );
-        if (formationSignalIdx >= 0) {
-          anchorIdx = Math.min(formationSignalIdx, lastClosedIdx);
+      // Preserve the main scanner's existing anchor behavior.
+      if (highlightTime != null) {
+        const patternIdx = findNearestIndexByTime(safeForChart, highlightTime);
+        if (patternIdx >= 0) {
+          anchorIdx = Math.min(patternIdx + 1, lastClosedIdx);
         }
       }
 
@@ -2969,11 +2897,6 @@ kineticScroll: {
 
       if (zoneAnchorTimeRef.current == null && showTradeLines && levels && highlightTime != null) {
         const signalIdx = findNearestIndexByTime(safeForChart, highlightTime);
-        if (signalIdx >= 0) {
-          zoneAnchorTime = safeForChart[signalIdx].time as UTCTimestamp;
-        }
-      } else if (zoneAnchorTimeRef.current == null && patternTradeSignalTime != null) {
-        const signalIdx = findNearestIndexByTime(safeForChart, patternTradeSignalTime);
         if (signalIdx >= 0) {
           zoneAnchorTime = safeForChart[signalIdx].time as UTCTimestamp;
         }
@@ -3167,6 +3090,8 @@ kineticScroll: {
     renkoCandles,
     renkoBoxSize,
     currentRenkoBox,
+    patternsEnabled,
+    getFormationSignals,
     activeShowTradeLines,
     activeLevels,
     applyTradeLinesWithLevels,
@@ -3214,7 +3139,7 @@ kineticScroll: {
       const lastT = last.time as number;
 
       if (t === lastT) rawCacheRef.current = [...raw.slice(0, -1), lc];
-      else if (t > lastT) rawCacheRef.current = [...raw, lc].slice(-(tf === "M1" ? 10_080 : 900));
+      else if (t > lastT) rawCacheRef.current = [...raw, lc].slice(-(LIVE_CHART_HISTORY_LIMIT[(tf ?? "").toUpperCase()] ?? Math.max(raw.length, 900)));
       else return;
     }
 
@@ -3261,10 +3186,13 @@ kineticScroll: {
       const prevRenko = displayCacheRef.current;
       displayCacheRef.current = renkoData;
 
-      const renkoChartData =
-        patternsEnabled
-          ? highlightRenkoPatternBricks(renkoData)
-          : renkoData;
+      const placements = patternsEnabled
+        ? projectFormationSignals(renkoData, getFormationSignals(safeRaw), true, tf)
+        : [];
+      const signalTimes = formationTimes(placements);
+      const previousSignalTimes = formationTimesRef.current;
+      const renkoChartData = paintFormationBars(renkoData, signalTimes);
+      formationPlacementsRef.current = placements;
 
       // VANTAGE-SMOOTH V2: do not rebuild the whole RENKO series on every tick.
       // setData() forces Lightweight Charts to rebuild the time scale and was the
@@ -3272,7 +3200,7 @@ kineticScroll: {
       // only the forming/new bricks. Fall back to setData only after a real rebuild.
       let canAppend = prevRenko.length > 0 && renkoData.length >= prevRenko.length;
       if (canAppend) {
-        const stableCount = Math.max(0, prevRenko.length - 1);
+        const stableCount = prevRenko.length;
         for (let i = 0; i < stableCount; i++) {
           if (Number(prevRenko[i]?.time) !== Number(renkoData[i]?.time)) {
             canAppend = false;
@@ -3280,6 +3208,14 @@ kineticScroll: {
           }
         }
       }
+
+      // A newly confirmed OHLC signal can belong to an older brick.
+      // Repaint history only when its highlight set actually changes.
+      if (canAppend) {
+        const firstUpdateTime = Number(renkoData[Math.max(0, prevRenko.length - 1)]?.time ?? Infinity);
+        if (historicalFormationPaintChanged(previousSignalTimes, signalTimes, firstUpdateTime)) canAppend = false;
+      }
+      formationTimesRef.current = signalTimes;
 
       if (canAppend) {
         const start = Math.max(0, prevRenko.length - 1);
@@ -3302,12 +3238,21 @@ kineticScroll: {
       try {
         const timeline = drawingTimelineSeriesRef.current;
         if (timeline && renkoData.length) {
-          const start = Math.max(0, prevRenko.length - 1);
-          for (let i = start; i < renkoData.length; i++) {
-            const t = Number(renkoData[i].time);
-            if (!Number.isFinite(t)) continue;
-            timeline.update({ time: renkoData[i].time } as any);
-            drawingTimelineLastTimeRef.current = t;
+          if (!canAppend && (prevRenko.length !== renkoData.length ||
+              prevRenko.some((c, i) => Number(c.time) !== Number(renkoData[i]?.time)))) {
+            const lockedViewport = (!followOnTick || detached || manualPanRef.current)
+              ? snapshotLogicalViewport() : null;
+            timeline.setData(renkoData.map((c) => ({ time: c.time } as any)));
+            drawingTimelineLastTimeRef.current = Number(renkoData[renkoData.length - 1].time);
+            restoreLogicalViewport(lockedViewport);
+          } else {
+            const start = Math.max(0, prevRenko.length - 1);
+            for (let i = start; i < renkoData.length; i++) {
+              const t = Number(renkoData[i].time);
+              if (!Number.isFinite(t)) continue;
+              timeline.update({ time: renkoData[i].time } as any);
+              drawingTimelineLastTimeRef.current = t;
+            }
           }
         }
       } catch {}
@@ -3319,7 +3264,10 @@ kineticScroll: {
       const prec = pricePrecision ?? guessPrecision(symbol, lastClose);
       const minMove = minMoveFromPrecision(prec);
       if (manualPanRef.current) deferredLiveIndicatorsRef.current = true;
-      else applyIndicators(renkoData, prec, minMove);
+      else {
+        applyIndicators(renkoData, prec, minMove);
+        if (patternsEnabled) scheduleOverlayRefresh();
+      }
 
       if (followOnTick && !detached && !manualPanRef.current) {
         try {
@@ -3346,7 +3294,13 @@ kineticScroll: {
       const lockedViewport = (!followOnTick || detached || manualPanRef.current)
         ? snapshotLogicalViewport()
         : null;
-      candleSeries.setData(ha);
+      const placements = patternsEnabled
+        ? projectFormationSignals(ha, getFormationSignals(safeRaw), false, tf)
+        : [];
+      const signalTimes = formationTimes(placements);
+      formationPlacementsRef.current = placements;
+      formationTimesRef.current = signalTimes;
+      candleSeries.setData(paintFormationBars(ha, signalTimes));
       invalidateOscillatorData();
       restoreLogicalViewport(lockedViewport);
       lastBarTimeRef.current = ha[ha.length - 1]?.time as UTCTimestamp;
@@ -3355,7 +3309,10 @@ kineticScroll: {
       const prec = pricePrecision ?? guessPrecision(symbol, lastClose);
       const minMove = minMoveFromPrecision(prec);
       if (manualPanRef.current) deferredLiveIndicatorsRef.current = true;
-      else applyIndicators(ha, prec, minMove);
+      else {
+        applyIndicators(ha, prec, minMove);
+        if (patternsEnabled) scheduleOverlayRefresh();
+      }
 
       if (followOnTick && !detached && !manualPanRef.current) {
         try {
@@ -3370,7 +3327,24 @@ kineticScroll: {
     // displayCacheRef still ended a few bars earlier. DrawingsLayer then clamped
     // the cursor to that stale last candle.
     displayCacheRef.current = safeRaw;
-    candleSeries.update(lc);
+    const placements = patternsEnabled
+      ? projectFormationSignals(safeRaw, getFormationSignals(safeRaw), false, tf)
+      : [];
+    const signalTimes = formationTimes(placements);
+    const previousSignalTimes = formationTimesRef.current;
+    formationPlacementsRef.current = placements;
+    formationTimesRef.current = signalTimes;
+    if (historicalFormationPaintChanged(previousSignalTimes, signalTimes, Number(lc.time))) {
+      // A signal normally becomes eligible on the next bar. Repaint once,
+      // preserving the manual viewport rather than rebuilding on every tick.
+      const lockedViewport = (!followOnTick || detached || manualPanRef.current)
+        ? snapshotLogicalViewport() : null;
+      candleSeries.setData(paintFormationBars(safeRaw, signalTimes));
+      restoreLogicalViewport(lockedViewport);
+      if (!manualPanRef.current) scheduleOverlayRefresh();
+    } else {
+      candleSeries.update(paintFormationBar(lc, signalTimes));
+    }
     invalidateOscillatorData();
     lastBarTimeRef.current = lc.time as UTCTimestamp;
 
@@ -3404,6 +3378,8 @@ kineticScroll: {
     followOnTick,
     detached,
     patternsEnabled,
+    getFormationSignals,
+    scheduleOverlayRefresh,
     applyIndicators,
     pricePrecision,
     followLatestBar,
@@ -4475,11 +4451,9 @@ kineticScroll: {
               {patternLabels.map((p) => (
                 <div
                   key={p.key}
-                  className={`absolute -translate-x-1/2 whitespace-nowrap border font-black text-slate-950 shadow-[0_0_10px_rgba(250,204,21,.35)] ${
-                    renko
-                      ? "rounded px-1.5 py-0.5 text-[9px] border-yellow-200 bg-yellow-400"
-                      : "rounded-md px-1.5 py-0.5 text-[9px] tracking-[0.03em] border-yellow-300/70 bg-yellow-400/95"
-                  }`}
+                  className="absolute -translate-x-1/2 whitespace-nowrap rounded-md border border-yellow-300/70 bg-yellow-400/95 px-1.5 py-0.5 text-[9px] font-black tracking-[0.03em] text-slate-950 shadow-[0_0_10px_rgba(250,204,21,.35)]"
+                  data-signal-time={p.signalTime}
+                  data-signal-side={p.side}
                   style={{ left: p.x, top: p.y }}
                 >
                   {p.label}
@@ -4575,7 +4549,7 @@ kineticScroll: {
               symbol={symbol}
               timeframe={tf ?? "default"}
               getDisplayCandles={() => displayCacheRef.current}
-              tradeZoneSpec={tradeZoneCanvasSpec}
+              tradeZoneSpec={activeShowTradeLines ? tradeZoneCanvasSpec : null}
               onManualPanStart={() => {
                 manualPanRef.current = true;
                 setFollowOnTick(false);
