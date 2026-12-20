@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { supabaseAdmin } from "@/lib/supabaseAdmin";
+import { getSupabaseAdmin, hasSupabaseAdminConfig } from "@/lib/supabaseAdmin";
 import { fetchFinnhubEconomicCalendar, fetchTradingEconomicsCalendar } from "@/lib/economicCalendar";
 
 export const dynamic = "force-dynamic";
@@ -28,7 +28,11 @@ export async function GET(req: Request) {
     const tradingEconomics = await fetchTradingEconomicsCalendar(from, to);
     if (tradingEconomics.length) return NextResponse.json(tradingEconomics);
 
-    const { data, error } = await supabaseAdmin
+    // Preview may use external providers but has no admin database access.
+    // Preserve the existing empty-array fallback without creating a client.
+    if (!hasSupabaseAdminConfig()) return NextResponse.json([]);
+
+    const { data, error } = await getSupabaseAdmin()
       .from("economic_events")
       .select("*")
       .gte("date", from)
