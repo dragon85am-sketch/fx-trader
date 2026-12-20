@@ -752,8 +752,8 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
   const out: CandlePattern[] = [];
   if (candles.length < FORMATION_EMA_PERIOD) return out;
 
-  // Same EMA formula as the chart, but always based on raw OHLC closes.
-  // Compare each historical signal with its own EMA value, never today's EMA.
+  // Formation detection always uses closed raw OHLC. The displayed marker
+  // belongs to the confirmed pivot candle, not a later breakout candle.
   const ema200 = calcEMA(candles.map((c) => toNum(c.close)), FORMATION_EMA_PERIOD);
   const passesEmaFilter = (i: number, side: "BUY" | "SELL") => {
     if (i < FORMATION_EMA_PERIOD - 1 || !Number.isFinite(ema200[i])) return false;
@@ -761,193 +761,77 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
     return side === "BUY" ? close > ema200[i] : close < ema200[i];
   };
 
-  const n = (v: any) => toNum(v);
-  const body = (c: any) => Math.abs(n(c.close) - n(c.open));
-  const range = (c: any) => Math.max(1e-12, n(c.high) - n(c.low));
-  const bull = (c: any) => n(c.close) > n(c.open);
-  const bear = (c: any) => n(c.close) < n(c.open);
-
-  const push = (
-    c: any,
-    label: string,
-    side: "BUY" | "SELL"
-  ) => {
-    out.push({
-      time: c.time as UTCTimestamp,
-      label,
-      side,
-      price: side === "BUY" ? n(c.low) : n(c.high),
-    });
-  };
-
-  // ============================================================
-  // HH + HL + BREAKOUT
-  //
-  // BUY:
-  // 1. wykrywamy swing low
-  // 2. potem swing high = HH
-  // 3. kolejny swing low musi być wyżej = HL
-  // 4. poziom wejścia = poprzedni HH
-  // 5. BUY dopiero gdy zamknięta zielona świeca wybije HH
-  //
-  // SELL:
-  // 1. swing high
-  // 2. potem swing low = LL
-  // 3. kolejny swing high niżej = LH
-  // 4. poziom wejścia = poprzedni LL
-  // 5. SELL po zamknięciu czerwonej świecy poniżej LL
-  // ============================================================
-
   const SWING = 3;
-  const MIN_BODY_RATIO = 0.45;
+  const high = (i: number) => toNum(candles[i].high);
+  const low = (i: number) => toNum(candles[i].low);
 
   const isSwingHigh = (idx: number) => {
     if (idx < SWING || idx >= candles.length - SWING) return false;
-    const h = n((candles[idx] as any).high);
-
+    const h = high(idx);
     for (let j = idx - SWING; j <= idx + SWING; j++) {
-      if (j === idx) continue;
-      if (n((candles[j] as any).high) >= h) return false;
+      if (j !== idx && high(j) >= h) return false;
     }
     return true;
   };
 
   const isSwingLow = (idx: number) => {
     if (idx < SWING || idx >= candles.length - SWING) return false;
-    const l = n((candles[idx] as any).low);
-
+    const l = low(idx);
     for (let j = idx - SWING; j <= idx + SWING; j++) {
-      if (j === idx) continue;
-      if (n((candles[j] as any).low) <= l) return false;
+      if (j !== idx && low(j) <= l) return false;
     }
     return true;
   };
 
   const highs: number[] = [];
   const lows: number[] = [];
-
   for (let i = SWING; i < candles.length - SWING; i++) {
     if (isSwingHigh(i)) highs.push(i);
     if (isSwingLow(i)) lows.push(i);
   }
 
-  // ========================= BUY =========================
-  // Szukamy sekwencji:
-  // LOW -> HH -> HL -> breakout HH
-  for (let h = 0; h < highs.length; h++) {
-    const hhIdx = highs[h];
+  const pushPivot = (idx: number, side: "BUY" | "SELL") => {
+    out.push({
+      time: candles[idx].time as UTCTimestamp,
+      label: side === "BUY" ? "BUY (HL)" : "SELL (LH)",
+      side,
+      price: side === "BUY" ? low(idx) : high(idx),
+    });
+  };
 
-    const prevLowIdx = [...lows]
-      .filter((i) => i < hhIdx)
-      .pop();
-
-    const hlIdx = lows.find((i) => i > hhIdx);
-
-    if (prevLowIdx == null || hlIdx == null) continue;
-
-    const prevLow = n((candles[prevLowIdx] as any).low);
-    const hh = n((candles[hhIdx] as any).high);
-    const hl = n((candles[hlIdx] as any).low);
-
-    // HL musi być wyżej niż poprzedni swing low.
-    if (!(hl > prevLow)) continue;
-
-    // HH powinien być wyżej niż wcześniejszy swing high.
-    const previousHighIdx = [...highs]
-      .filter((i) => i < hhIdx)
-      .pop();
-
-    if (previousHighIdx != null) {
-      const previousHigh = n((candles[previousHighIdx] as any).high);
-      if (!(hh > previousHigh)) continue;
-    }
-
-    // Po HL szukamy wybicia HH świecą zamkniętą.
-    for (let i = hlIdx + 1; i < candles.length; i++) {
-      const c: any = candles[i];
-
-      // Jeśli przed wybiciem cena zaneguje HL, setup anulowany.
-      if (n(c.low) < hl) break;
-
-      const bodyRatio = body(c) / range(c);
-
-      const breakout =
-        bull(c) &&
-        bodyRatio >= MIN_BODY_RATIO &&
-        n(c.close) > hh;
-
-      if (breakout && i >= hlIdx + SWING) {
-        // A qualifying breakout is consumed even if EMA rejects it.
-        // Do not turn a rejected breakout into a delayed signal later.
-        if (passesEmaFilter(i, "BUY")) push(c, "BUY", "BUY");
-        break;
-      }
-    }
+  // BUY: previous swing low -> HH -> HL.
+  // HH must exceed the preceding swing high; HL must exceed the preceding
+  // swing low. The latest high before HL must belong to this same swing.
+  // Only after the three closed bars to the right of HL exist is it painted.
+  // No breakout, candle-color or body-size requirement.
+  let highPos = -1;
+  for (let l = 1; l < lows.length; l++) {
+    const hlIdx = lows[l];
+    const prevLowIdx = lows[l - 1];
+    while (highPos + 1 < highs.length && highs[highPos + 1] < hlIdx) highPos++;
+    if (highPos < 1) continue;
+    const hhIdx = highs[highPos];
+    const previousHighIdx = highs[highPos - 1];
+    if (hhIdx <= prevLowIdx || !(high(hhIdx) > high(previousHighIdx))) continue;
+    if (!(low(hlIdx) > low(prevLowIdx))) continue;
+    if (passesEmaFilter(hlIdx, "BUY")) pushPivot(hlIdx, "BUY");
   }
 
-  // ========================= SELL =========================
-  // Szukamy sekwencji:
-  // HIGH -> LL -> LH -> breakout LL
-  for (let l = 0; l < lows.length; l++) {
-    const llIdx = lows[l];
-
-    const prevHighIdx = [...highs]
-      .filter((i) => i < llIdx)
-      .pop();
-
-    const lhIdx = highs.find((i) => i > llIdx);
-
-    if (prevHighIdx == null || lhIdx == null) continue;
-
-    const prevHigh = n((candles[prevHighIdx] as any).high);
-    const ll = n((candles[llIdx] as any).low);
-    const lh = n((candles[lhIdx] as any).high);
-
-    // LH musi być niżej niż poprzedni swing high.
-    if (!(lh < prevHigh)) continue;
-
-    // LL powinien być niżej niż wcześniejszy swing low.
-    const previousLowIdx = [...lows]
-      .filter((i) => i < llIdx)
-      .pop();
-
-    if (previousLowIdx != null) {
-      const previousLow = n((candles[previousLowIdx] as any).low);
-      if (!(ll < previousLow)) continue;
-    }
-
-    // Po LH szukamy wybicia LL świecą zamkniętą.
-    for (let i = lhIdx + 1; i < candles.length; i++) {
-      const c: any = candles[i];
-
-      // Jeśli przed wybiciem cena zaneguje LH, setup anulowany.
-      if (n(c.high) > lh) break;
-
-      const bodyRatio = body(c) / range(c);
-
-      const breakout =
-        bear(c) &&
-        bodyRatio >= MIN_BODY_RATIO &&
-        n(c.close) < ll;
-
-      if (breakout && i >= lhIdx + SWING) {
-        if (passesEmaFilter(i, "SELL")) push(c, "SELL", "SELL");
-        break;
-      }
-    }
+  // SELL: previous swing high -> LL -> LH, symmetrical confirmation.
+  let lowPos = -1;
+  for (let h = 1; h < highs.length; h++) {
+    const lhIdx = highs[h];
+    const prevHighIdx = highs[h - 1];
+    while (lowPos + 1 < lows.length && lows[lowPos + 1] < lhIdx) lowPos++;
+    if (lowPos < 1) continue;
+    const llIdx = lows[lowPos];
+    const previousLowIdx = lows[lowPos - 1];
+    if (llIdx <= prevHighIdx || !(low(llIdx) < low(previousLowIdx))) continue;
+    if (!(high(lhIdx) < high(prevHighIdx))) continue;
+    if (passesEmaFilter(lhIdx, "SELL")) pushPivot(lhIdx, "SELL");
   }
 
-  // Bez duplikatów, maksymalnie 40 najnowszych sygnałów.
-  const unique = Array.from(
-    new Map(
-      out.map((p) => [
-        `${Number(p.time)}-${p.label}-${p.side}`,
-        p,
-      ])
-    ).values()
-  ).sort((a, b) => Number(a.time) - Number(b.time));
-
-  return unique.slice(-40);
+  return out.sort((a, b) => Number(a.time) - Number(b.time)).slice(-40);
 }
 
 /* =========================
