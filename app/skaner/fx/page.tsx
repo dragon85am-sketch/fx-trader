@@ -2724,14 +2724,14 @@ export default function MarketScannerPage() {
 
   // Deep history is loaded ONLY for the chart the user currently has open.
   // M1 is capped around 7 days to keep drawing/live interactions responsive;
-  // M5+ targets roughly 30 calendar days (D1 keeps a wider 300-bar context).
+  // H4/D1 keep 300 bars to allow the EMA 200 formation filter to warm up.
   const CHART_HISTORY_LIMIT: Record<Timeframe, number> = {
     M1: 10_080,
     M5: 8_640,
     M15: 2_880,
     M30: 1_440,
     H1: 720,
-    H4: 180,
+    H4: 300,
     D1: 300,
   };
   const [chartHistoryVersion, setChartHistoryVersion] = React.useState(0);

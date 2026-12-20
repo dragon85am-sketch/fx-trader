@@ -757,8 +757,9 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
   const ema200 = calcEMA(candles.map((c) => toNum(c.close)), FORMATION_EMA_PERIOD);
   const passesEmaFilter = (i: number, side: "BUY" | "SELL") => {
     if (i < FORMATION_EMA_PERIOD - 1 || !Number.isFinite(ema200[i])) return false;
-    const close = toNum(candles[i].close);
-    return side === "BUY" ? close > ema200[i] : close < ema200[i];
+    // The entire pivot candle must be on the correct side of the raw EMA 200.
+    const pivot = side === "BUY" ? Number(candles[i].low) : Number(candles[i].high);
+    return Number.isFinite(pivot) && (side === "BUY" ? pivot > ema200[i] : pivot < ema200[i]);
   };
 
   const SWING = 3;
@@ -793,7 +794,7 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
   const pushPivot = (idx: number, side: "BUY" | "SELL") => {
     out.push({
       time: candles[idx].time as UTCTimestamp,
-      label: side === "BUY" ? "BUY (HL)" : "SELL (LH)",
+      label: side,
       side,
       price: side === "BUY" ? low(idx) : high(idx),
     });
@@ -802,7 +803,7 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
   // BUY: previous swing low -> HH -> HL.
   // HH must exceed the preceding swing high; HL must exceed the preceding
   // swing low. The latest high before HL must belong to this same swing.
-  // Only after the three closed bars to the right of HL exist is it painted.
+  // Only show the label after the three closed bars to the right of HL exist.
   // No breakout, candle-color or body-size requirement.
   let highPos = -1;
   for (let l = 1; l < lows.length; l++) {
@@ -898,35 +899,36 @@ function projectFormationSignals(
   return out;
 }
 
-function formationTimes(placements: FormationPlacement[]) {
-  return new Set(placements.map(({ bar }) => Number(bar.time)));
+// Keep the EMA-200 display aligned with the raw OHLC filter in every chart mode.
+function projectCanonicalEma200(
+  raw: CandlestickData[], displayed: CandlestickData[], precision: number
+): LineData[] {
+  if (!raw.length) return [];
+  const ema = calcEMA(raw.map(c => toNum(c.close)), FORMATION_EMA_PERIOD);
+  const out: LineData[] = [];
+  let j = -1;
+  for (const bar of displayed as FormationDisplayBar[]) {
+    const sourceTime = Number(bar.renkoSourceTime ?? bar.time);
+    while (j + 1 < raw.length && Number(raw[j + 1].time) <= sourceTime) j++;
+    if (j < 0 || !Number.isFinite(ema[j])) continue;
+    out.push({ time: bar.time as UTCTimestamp, value: Number(ema[j].toFixed(Math.min(precision + 1, 8))) });
+  }
+  return out;
 }
 
-function paintFormationBar(c: CandlestickData, signalTimes: Set<number>): CandlestickData {
-  if (!signalTimes.has(Number(c.time))) return c;
-  return {
-    ...c,
-    color: "#facc15",
-    borderColor: "#fde047",
-    wickColor: "#facc15",
-  } as CandlestickData;
-}
-
-function paintFormationBars(candles: CandlestickData[], signalTimes: Set<number>) {
-  if (!signalTimes.size) return candles;
-  return candles.map((c) => paintFormationBar(c, signalTimes));
-}
-
-function historicalFormationPaintChanged(previous: Set<number>, next: Set<number>, updateFrom: number) {
-  for (const t of previous) if (t < updateFrom && !next.has(t)) return true;
-  for (const t of next) if (t < updateFrom && !previous.has(t)) return true;
-  return false;
+function formationPlacementsChanged(previous: FormationPlacement[], next: FormationPlacement[]) {
+  return previous.length !== next.length || next.some((p, i) =>
+    Number(p.signal.time) !== Number(previous[i].signal.time) ||
+    p.signal.side !== previous[i].signal.side ||
+    Number(p.bar.time) !== Number(previous[i].bar.time) ||
+    p.bar.high !== previous[i].bar.high || p.bar.low !== previous[i].bar.low
+  );
 }
 
 // Same history limits as the page: do not discard thousands of M5/M15
 // candles on the first new live bar and recalculate EMA/formations differently.
 const LIVE_CHART_HISTORY_LIMIT: Record<string, number> = {
-  M1: 10080, M5: 8640, M15: 2880, M30: 1440, H1: 720, H4: 180, D1: 300,
+  M1: 10080, M5: 8640, M15: 2880, M30: 1440, H1: 720, H4: 300, D1: 300,
 };
 
 /* =========================
@@ -1179,7 +1181,6 @@ externalCrosshairTime,
     signals: CandlePattern[];
     key: string;
   } | null>(null);
-  const formationTimesRef = React.useRef<Set<number>>(new Set());
   const formationPlacementsRef = React.useRef<FormationPlacement[]>([]);
 
   const getFormationSignals = React.useCallback((raw: CandlestickData[]) => {
@@ -1488,7 +1489,7 @@ externalCrosshairTime,
     if (!chart || !candleSeries || !displayCacheRef.current.length) return [];
 
     try {
-      // Exactly the same projection that colored the rendered bars.
+      // Use the shared projection for labels without changing candle colors.
       // No separate detection/nearest-time decision during React render.
       const stacks = new Map<string, number>();
       return formationPlacementsRef.current.flatMap(({ signal: p, bar }) => {
@@ -2145,11 +2146,13 @@ externalCrosshairTime,
           lastValueVisible: false,
         });
 
-        const emaArr = calcEMA(closes, period);
-        const data: LineData[] = safeForChart.map((c, i) => ({
-          time: c.time as UTCTimestamp,
-          value: Number(emaArr[i].toFixed(Math.min(prec + 1, 8))),
-        }));
+        const emaArr = period === FORMATION_EMA_PERIOD ? [] : calcEMA(closes, period);
+        const data: LineData[] = period === FORMATION_EMA_PERIOD
+          ? projectCanonicalEma200(rawCacheRef.current, safeForChart, prec)
+          : safeForChart.map((c, i) => ({
+              time: c.time as UTCTimestamp,
+              value: Number(emaArr[i].toFixed(Math.min(prec + 1, 8))),
+            }));
         s.setData(data);
       }
 
@@ -2552,7 +2555,6 @@ kineticScroll: {
 
       rawCacheRef.current = [];
       formationCacheRef.current = null;
-      formationTimesRef.current = new Set();
       formationPlacementsRef.current = [];
       displayCacheRef.current = [];
       lastBarTimeRef.current = null;
@@ -2613,7 +2615,6 @@ kineticScroll: {
       setZoneLabels([]);
       displayCacheRef.current = [];
       formationPlacementsRef.current = [];
-      formationTimesRef.current = new Set();
       setFreezeDebug({
         frozen: false,
         entry: null,
@@ -2670,10 +2671,7 @@ kineticScroll: {
     const placements = patternsEnabled
       ? projectFormationSignals(safeForChart, getFormationSignals(safeRaw), renko, tf)
       : [];
-    const signalTimes = formationTimes(placements);
     formationPlacementsRef.current = placements;
-    formationTimesRef.current = signalTimes;
-    const chartData = paintFormationBars(safeForChart, signalTimes);
 
     const ts: any = chart.timeScale();
     const modeNow = renko ? "RENKO" : heikinAshi ? "HA" : "CANDLES";
@@ -2684,7 +2682,7 @@ kineticScroll: {
     // Snapshot the visible MARKET-TIME window before setData(). Lightweight Charts
     // may otherwise recalculate logical indexes (especially for Renko) and the
     // drawing overlay appears to jump.
-    candleSeries.setData(chartData);
+    candleSeries.setData(safeForChart);
     invalidateOscillatorData();
     presentationModeRef.current = modeNow;
 
@@ -3073,10 +3071,9 @@ kineticScroll: {
       const placements = patternsEnabled
         ? projectFormationSignals(renkoData, getFormationSignals(safeRaw), true, tf)
         : [];
-      const signalTimes = formationTimes(placements);
-      const previousSignalTimes = formationTimesRef.current;
-      const renkoChartData = paintFormationBars(renkoData, signalTimes);
+      const labelsChanged = formationPlacementsChanged(formationPlacementsRef.current, placements);
       formationPlacementsRef.current = placements;
+      if (labelsChanged && !manualPanRef.current) scheduleOverlayRefresh();
 
       // VANTAGE-SMOOTH V2: do not rebuild the whole RENKO series on every tick.
       // setData() forces Lightweight Charts to rebuild the time scale and was the
@@ -3093,18 +3090,10 @@ kineticScroll: {
         }
       }
 
-      // A newly confirmed OHLC signal can belong to an older brick.
-      // Repaint history only when its highlight set actually changes.
-      if (canAppend) {
-        const firstUpdateTime = Number(renkoData[Math.max(0, prevRenko.length - 1)]?.time ?? Infinity);
-        if (historicalFormationPaintChanged(previousSignalTimes, signalTimes, firstUpdateTime)) canAppend = false;
-      }
-      formationTimesRef.current = signalTimes;
-
       if (canAppend) {
         const start = Math.max(0, prevRenko.length - 1);
-        for (let i = start; i < renkoChartData.length; i++) {
-          candleSeries.update(renkoChartData[i] as any);
+        for (let i = start; i < renkoData.length; i++) {
+          candleSeries.update(renkoData[i] as any);
         }
       } else {
         // A real RENKO rebuild is rare, but setData() can recalculate the logical
@@ -3112,7 +3101,7 @@ kineticScroll: {
         const lockedViewport = (!followOnTick || detached || manualPanRef.current)
           ? snapshotLogicalViewport()
           : null;
-        candleSeries.setData(renkoChartData);
+        candleSeries.setData(renkoData);
         restoreLogicalViewport(lockedViewport);
       }
 
@@ -3181,10 +3170,10 @@ kineticScroll: {
       const placements = patternsEnabled
         ? projectFormationSignals(ha, getFormationSignals(safeRaw), false, tf)
         : [];
-      const signalTimes = formationTimes(placements);
+      const labelsChanged = formationPlacementsChanged(formationPlacementsRef.current, placements);
       formationPlacementsRef.current = placements;
-      formationTimesRef.current = signalTimes;
-      candleSeries.setData(paintFormationBars(ha, signalTimes));
+      candleSeries.setData(ha);
+      if (labelsChanged && !manualPanRef.current) scheduleOverlayRefresh();
       invalidateOscillatorData();
       restoreLogicalViewport(lockedViewport);
       lastBarTimeRef.current = ha[ha.length - 1]?.time as UTCTimestamp;
@@ -3214,21 +3203,10 @@ kineticScroll: {
     const placements = patternsEnabled
       ? projectFormationSignals(safeRaw, getFormationSignals(safeRaw), false, tf)
       : [];
-    const signalTimes = formationTimes(placements);
-    const previousSignalTimes = formationTimesRef.current;
+    const labelsChanged = formationPlacementsChanged(formationPlacementsRef.current, placements);
     formationPlacementsRef.current = placements;
-    formationTimesRef.current = signalTimes;
-    if (historicalFormationPaintChanged(previousSignalTimes, signalTimes, Number(lc.time))) {
-      // A signal normally becomes eligible on the next bar. Repaint once,
-      // preserving the manual viewport rather than rebuilding on every tick.
-      const lockedViewport = (!followOnTick || detached || manualPanRef.current)
-        ? snapshotLogicalViewport() : null;
-      candleSeries.setData(paintFormationBars(safeRaw, signalTimes));
-      restoreLogicalViewport(lockedViewport);
-      if (!manualPanRef.current) scheduleOverlayRefresh();
-    } else {
-      candleSeries.update(paintFormationBar(lc, signalTimes));
-    }
+    candleSeries.update(lc);
+    if (labelsChanged && !manualPanRef.current) scheduleOverlayRefresh();
     invalidateOscillatorData();
     lastBarTimeRef.current = lc.time as UTCTimestamp;
 
