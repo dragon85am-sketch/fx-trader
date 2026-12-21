@@ -5682,6 +5682,7 @@ if (closedNow.length) {
                   heikinAshi={heikinAshi}
                   renko={renko}
                   renkoCandles={effectiveRenkoCandles as any}
+                  renkoSourceTf={renkoSource === "M1" || renkoSource === "M5" ? renkoSource : tf}
                   renkoBoxSize={renkoBoxSize > 0 ? renkoBoxSize : undefined}
                   showTradeLines={!!scannerChartLevels}
                   levels={scannerChartLevels}

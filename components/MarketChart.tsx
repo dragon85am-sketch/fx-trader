@@ -92,6 +92,7 @@ type Props = {
   heikinAshi?: boolean;
   renko?: boolean;
   renkoCandles?: CandlestickData[];
+  renkoSourceTf?: string;
   renkoBoxSize?: number;
   showTradeLines?: boolean;
   levels?: Levels;
@@ -725,6 +726,7 @@ function buildSupertrendLines(
 ========================= */
 type CandlePattern = {
   time: UTCTimestamp;
+  confirmedThrough: UTCTimestamp;
   label: string;
   side: "BUY" | "SELL" | "NEUTRAL";
   price: number;
@@ -794,6 +796,7 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
   const pushPivot = (idx: number, side: "BUY" | "SELL") => {
     out.push({
       time: candles[idx].time as UTCTimestamp,
+      confirmedThrough: candles[idx + SWING].time as UTCTimestamp,
       label: side,
       side,
       price: side === "BUY" ? low(idx) : high(idx),
@@ -845,7 +848,9 @@ function projectFormationSignals(
   candles: CandlestickData[],
   signals: CandlePattern[],
   renko: boolean,
-  tf?: string
+  tf?: string,
+  raw: CandlestickData[] = [],
+  sourceTf: string | undefined = tf
 ): FormationPlacement[] {
   if (!candles.length || !signals.length) return [];
   const out: FormationPlacement[] = [];
@@ -865,35 +870,62 @@ function projectFormationSignals(
     return out;
   }
 
+  // Raw OHLC remains the single signal source. A Renko brick is only a
+  // presentation anchor when it confirms the same direction, within the
+  // original pivot's confirmation window. Never attach to stale/opposite bars.
+  const seconds = FORMATION_TF_SECONDS[(tf ?? "").toUpperCase()];
+  const sourceSeconds = FORMATION_TF_SECONDS[(sourceTf ?? "").toUpperCase()];
+  if (!seconds || !sourceSeconds || raw.length < FORMATION_EMA_PERIOD) return out;
   const bars = candles as FormationDisplayBar[];
   const sourceTime = (b: FormationDisplayBar) => Number(b.renkoSourceTime ?? b.time);
-  const coverageStart = Number(bars[0].renkoCoverageStart ?? sourceTime(bars[0]));
-  const seconds = FORMATION_TF_SECONDS[(tf ?? "").toUpperCase()] ?? 1;
-  const completed = bars.filter((b) => !b.renkoForming);
+  const completed = bars.filter(b => !b.renkoForming && Number.isFinite(sourceTime(b)));
+  const ema = calcEMA(raw.map(c => toNum(c.close)), FORMATION_EMA_PERIOD);
+  const now = Date.now() / 1000;
+  const used = new Set<number>();
 
   for (const signal of signals) {
+    if (signal.side !== "BUY" && signal.side !== "SELL") continue;
     const from = Number(signal.time);
-    const end = from + seconds;
-    // Do not collapse signals from unavailable history onto the first brick.
-    if (!Number.isFinite(from) || end <= coverageStart) continue;
+    const end = Number(signal.confirmedThrough) + seconds;
+    if (!Number.isFinite(from) || !Number.isFinite(end) || end > now || end <= from) continue;
 
-    // Last completed Renko brick generated before the signal candle closed.
-    // Prefer the final brick of that same candle; if no brick formed there,
-    // use the most recent prior completed brick (not a future brick).
+    // First potential brick at or after the canonical pivot, not the last
+    // brick before it. Source timestamps, not fabricated +1s display times.
     let lo = 0;
     let hi = completed.length;
     while (lo < hi) {
       const mid = Math.floor((lo + hi) / 2);
-      if (sourceTime(completed[mid]) < end) lo = mid + 1;
+      if (sourceTime(completed[mid]) < from) lo = mid + 1;
       else hi = mid;
     }
-    let bar: FormationDisplayBar | undefined = lo > 0 ? completed[lo - 1] : undefined;
-    if (!bar) {
-      // If no complete brick exists yet, an available brick of the signal
-      // interval can still show the confirmed label. Never invent a brick.
-      bar = bars.find((b) => sourceTime(b) >= from && sourceTime(b) < end);
+
+    for (let i = Math.max(1, lo); i < completed.length; i++) {
+      const bar = completed[i];
+      const prev = completed[i - 1];
+      const t = sourceTime(bar);
+      if (t + sourceSeconds > end || t + sourceSeconds > now) break;
+      if (used.has(Number(bar.time))) continue;
+      const isBuy = signal.side === "BUY";
+      const reversal = isBuy
+        ? prev.close < prev.open && bar.close > bar.open
+        : prev.close > prev.open && bar.close < bar.open;
+      if (!reversal) continue;
+
+      // Same raw EMA value used by the displayed EMA line at this brick's
+      // source time. Require the entire visible brick on the proper side.
+      let l = 0, h = raw.length;
+      while (l < h) {
+        const mid = Math.floor((l + h) / 2);
+        if (Number(raw[mid].time) <= t) l = mid + 1;
+        else h = mid;
+      }
+      const j = l - 1;
+      if (j < FORMATION_EMA_PERIOD - 1 || !Number.isFinite(ema[j])) continue;
+      if (isBuy ? !(bar.low > ema[j]) : !(bar.high < ema[j])) continue;
+      out.push({ signal, bar });
+      used.add(Number(bar.time));
+      break;
     }
-    if (bar) out.push({ signal, bar });
   }
 
   return out;
@@ -923,6 +955,18 @@ function formationPlacementsChanged(previous: FormationPlacement[], next: Format
     Number(p.bar.time) !== Number(previous[i].bar.time) ||
     p.bar.high !== previous[i].bar.high || p.bar.low !== previous[i].bar.low
   );
+}
+
+// The series cache must match the rendered price and direction, not just
+// timestamps. A correction at a historical time requires a real rebuild.
+function renkoHistoryCanAppend(previous: CandlestickData[], next: CandlestickData[]) {
+  if (!previous.length || next.length < previous.length) return false;
+  return previous.every((bar, i) => {
+    const n = next[i];
+    if (Number(bar.time) !== Number(n.time)) return false;
+    return i === previous.length - 1 ||
+      (bar.open === n.open && bar.high === n.high && bar.low === n.low && bar.close === n.close);
+  });
 }
 
 // Same history limits as the page: do not discard thousands of M5/M15
@@ -1013,6 +1057,7 @@ export default function MarketChart({
   heikinAshi = false,
   renko = false,
   renkoCandles = [],
+  renkoSourceTf,
   renkoBoxSize,
   showTradeLines = false,
   levels,
@@ -2669,7 +2714,7 @@ kineticScroll: {
     } catch {}
 
     const placements = patternsEnabled
-      ? projectFormationSignals(safeForChart, getFormationSignals(safeRaw), renko, tf)
+      ? projectFormationSignals(safeForChart, getFormationSignals(safeRaw), renko, tf, safeRaw, renkoCandles.length ? renkoSourceTf ?? tf : tf)
       : [];
     formationPlacementsRef.current = placements;
 
@@ -2970,6 +3015,7 @@ kineticScroll: {
     heikinAshi,
     renko,
     renkoCandles,
+    renkoSourceTf,
     renkoBoxSize,
     currentRenkoBox,
     patternsEnabled,
@@ -3069,7 +3115,7 @@ kineticScroll: {
       displayCacheRef.current = renkoData;
 
       const placements = patternsEnabled
-        ? projectFormationSignals(renkoData, getFormationSignals(safeRaw), true, tf)
+        ? projectFormationSignals(renkoData, getFormationSignals(safeRaw), true, tf, safeRaw, renkoCandles.length ? renkoSourceTf ?? tf : tf)
         : [];
       const labelsChanged = formationPlacementsChanged(formationPlacementsRef.current, placements);
       formationPlacementsRef.current = placements;
@@ -3079,16 +3125,7 @@ kineticScroll: {
       // setData() forces Lightweight Charts to rebuild the time scale and was the
       // main source of lag / viewport kick-back. If history is unchanged, update
       // only the forming/new bricks. Fall back to setData only after a real rebuild.
-      let canAppend = prevRenko.length > 0 && renkoData.length >= prevRenko.length;
-      if (canAppend) {
-        const stableCount = prevRenko.length;
-        for (let i = 0; i < stableCount; i++) {
-          if (Number(prevRenko[i]?.time) !== Number(renkoData[i]?.time)) {
-            canAppend = false;
-            break;
-          }
-        }
-      }
+      const canAppend = renkoHistoryCanAppend(prevRenko, renkoData);
 
       if (canAppend) {
         const start = Math.max(0, prevRenko.length - 1);
@@ -3236,6 +3273,7 @@ kineticScroll: {
     tf,
     heikinAshi,
     renko,
+    renkoSourceTf,
     currentRenkoBox,
     followOnTick,
     detached,
