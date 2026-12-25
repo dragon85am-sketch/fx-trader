@@ -2739,6 +2739,11 @@ export default function MarketScannerPage() {
   const [heikinAshi, setHeikinAshi] = React.useState(false);
   const [renko, setRenko] = React.useState(false);
   const [renkoBoxSize, setRenkoBoxSize] = React.useState<number>(0);
+  const [renkoPmoFilter, setRenkoPmoFilter] = React.useState(false);
+  const [renkoDraftPmoFilter, setRenkoDraftPmoFilter] = React.useState(false);
+  React.useEffect(() => {
+    try { setRenkoPmoFilter(window.localStorage.getItem("fxtrade:renko:pmo-filter-v1") === "true"); } catch {}
+  }, []);
   const [renkoPanelOpen, setRenkoPanelOpen] = React.useState(false);
   const [renkoDraftMode, setRenkoDraftMode] =
     React.useState<"AUTO" | "MANUAL">("AUTO");
@@ -2760,6 +2765,9 @@ export default function MarketScannerPage() {
   // Cancel the browser default without stopping chart wheel handlers.
   React.useEffect(() => {
     const preventPageWheel = (event: WheelEvent) => {
+      // Keep page scrolling locked, but allow the settings panel to scroll
+      // when its contents do not fit the screen.
+      if (event.target instanceof Element && event.target.closest("[data-renko-settings-scroll]")) return;
       if (!event.ctrlKey && event.cancelable) event.preventDefault();
     };
     window.addEventListener("wheel", preventPageWheel, { capture: true, passive: false });
@@ -3196,26 +3204,18 @@ React.useEffect(() => {
     };
 
     const onFsChange = () => {
-      setIsFullscreen(!!document.fullscreenElement);
+      setIsFullscreen(document.fullscreenElement === rightPanelRef.current);
       requestAnimationFrame(syncViewport);
       window.setTimeout(syncViewport, 120);
     };
 
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && document.fullscreenElement) {
-        void document.exitFullscreen?.();
-      }
-    };
-
     syncViewport();
     document.addEventListener("fullscreenchange", onFsChange);
-    document.addEventListener("keydown", onKey);
     window.addEventListener("resize", syncViewport);
     window.addEventListener("orientationchange", syncViewport);
 
     return () => {
       document.removeEventListener("fullscreenchange", onFsChange);
-      document.removeEventListener("keydown", onKey);
       window.removeEventListener("resize", syncViewport);
       window.removeEventListener("orientationchange", syncViewport);
     };
@@ -3232,6 +3232,10 @@ React.useEffect(() => {
   }, []);
 
   const landscapeFullscreen = isFullscreen;
+  // A native fullscreen element is the browser's top layer. All dialogs
+  // must be mounted inside it, not in document.body outside that layer.
+  const settingsPortalHost = typeof document === "undefined" ? null
+    : landscapeFullscreen && rightPanelRef.current ? rightPanelRef.current : document.body;
   // Fullscreen = tryb CHART MODE na każdej orientacji.
   // Nie polegamy na orientation state, bo część mobilnych przeglądarek
   // aktualizuje fullscreen/orientation w różnej kolejności.
@@ -3267,11 +3271,13 @@ React.useEffect(() => {
   }, [landscapeFullscreen, activeOscillators.length]);
   const availableChartSpace = fitBudget ?? Math.max(220, viewportH - 225);
   const oscillatorCount = activeOscillators.length;
-  const oscillatorPlotCap = oscillatorCount ? Math.max(64, Math.min(200,
+  const oscillatorAutoPlotHeight = oscillatorCount ? Math.max(64, Math.min(200,
     Math.floor((availableChartSpace * (landscapeFullscreen ? 0.20 : 0.22)) / oscillatorCount - 58))) : 0;
+  // Reserve the compact automatic panels. Manually enlarged panels extend
+  // downwards without repeatedly resizing or recentering the price chart.
   const fittedChartHeight = Math.max(180, Math.min(
     landscapeFullscreen ? availableChartSpace : Math.max(180, chartHeight),
-    availableChartSpace - oscillatorCount * (oscillatorPlotCap + 58) - (oscillatorCount ? 8 : 0)
+    availableChartSpace - oscillatorCount * (oscillatorAutoPlotHeight + 58) - (oscillatorCount ? 8 : 0)
   ));
 
   React.useEffect(() => {
@@ -3295,6 +3301,10 @@ React.useEffect(() => {
         setEmaPanelOpen(false);
         setBbPanelOpen(false);
         setToolsPanelOpen(false);
+        setRenkoPanelOpen(false);
+        setSupertrendPanelOpen(false);
+        setTargetsPanelOpen(false);
+        setOscillatorMenuOpen(false);
       }
     };
 
@@ -4983,7 +4993,7 @@ if (closedNow.length) {
 >
   <GearIcon />
 </button>
-{emaPanelOpen && typeof document !== "undefined" ? createPortal(
+{emaPanelOpen && settingsPortalHost ? createPortal(
   <div className="fixed inset-0 z-[11000] flex items-center justify-center bg-[#020b1b]/75 p-3 backdrop-blur-sm" onMouseDown={() => setEmaPanelOpen(false)}>
     <div role="dialog" aria-modal="true" aria-label="EMA SETTINGS" className="max-h-[92vh] w-full max-w-[440px] overflow-y-auto rounded-3xl border border-cyan-400/40 bg-[linear-gradient(180deg,#103e70,#071b36)] p-5 shadow-[0_24px_80px_rgba(0,0,0,.7),0_0_24px_rgba(14,165,233,.2)]" onMouseDown={(e) => e.stopPropagation()}>
     <div className="flex items-center justify-between">
@@ -5137,7 +5147,7 @@ if (closedNow.length) {
       ))}
     </div>
     </div>
-  </div>, document.body
+  </div>, settingsPortalHost
 ) : null}
 <div className="relative flex items-center gap-1" ref={bbPanelWrapRef}>
   <button aria-pressed={bbState.enabled}
@@ -5165,7 +5175,7 @@ if (closedNow.length) {
     <GearIcon />
   </button>
 
-  {bbPanelOpen && typeof document !== "undefined" ? createPortal(
+  {bbPanelOpen && settingsPortalHost ? createPortal(
   <div
     className="fixed right-3 top-20 z-[999999] max-h-[calc(100dvh-6rem)] w-[calc(100vw-1.5rem)] max-w-[420px] overflow-y-auto rounded-3xl border border-sky-300/20 bg-[linear-gradient(180deg,#10477f_0%,#0b315c_48%,#082749_100%)] p-5 shadow-[0_24px_60px_rgba(0,0,0,.45),0_0_28px_rgba(14,165,233,.12)] sm:right-5 sm:top-24"
     onClick={(e) => e.stopPropagation()}
@@ -5357,7 +5367,7 @@ if (closedNow.length) {
       </button>
     </div>
   </div>,
-  document.body
+  settingsPortalHost
 ) : null}
 </div>
                     <button aria-pressed={heikinAshi}
@@ -5400,6 +5410,7 @@ if (closedNow.length) {
                         setRenkoDraftMode(renkoBoxSize > 0 ? "MANUAL" : "AUTO");
                         setRenkoDraftBoxSize(renkoBoxSize > 0 ? renkoBoxSize : 0);
                         setRenkoDraftSource(renkoSource);
+                        setRenkoDraftPmoFilter(renkoPmoFilter);
                         setRenkoPanelOpen(true);
                       }}
                       title="Ustawienia Renko"
@@ -5433,7 +5444,7 @@ if (closedNow.length) {
                         className={cn("inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[10px] font-bold sm:text-sm", oscillatorMenuOpen || activeOscillators.length ? FX_GLOW_ON : FX_GLOW_OFF)}>
                         <Activity className="h-3.5 w-3.5"/> OSCYLATORY {activeOscillators.length ? `(${activeOscillators.length})` : ""} ▾
                       </button>
-                      {oscillatorMenuOpen && typeof document !== "undefined" && createPortal(
+                      {oscillatorMenuOpen && settingsPortalHost && createPortal(
                         <>
                         <div className="fixed inset-0 z-[9998]" onClick={() => setOscillatorMenuOpen(false)} aria-hidden="true" />
                         <div role="dialog" aria-label="Wybór oscylatorów" className="fixed z-[9999] w-[min(420px,calc(100vw-24px))] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-2xl border border-sky-400/40 bg-[#17243d] p-3 text-white shadow-[0_24px_65px_rgba(0,0,0,.7)]" style={{ top: oscillatorMenuPosition.top, left: oscillatorMenuPosition.left }} onClick={e => e.stopPropagation()}>
@@ -5447,7 +5458,7 @@ if (closedNow.length) {
                         </div>
                         <button type="button" onClick={() => setActiveOscillators([])} className="mt-3 w-full py-1 text-center text-sm text-red-400 hover:text-red-300">Usuń wszystkie ({activeOscillators.length})</button>
                       </div>
-                        </>, document.body)}
+                        </>, settingsPortalHost)}
                     </div>
 
                     <button aria-pressed={supertrendEnabled}
@@ -5570,7 +5581,7 @@ if (closedNow.length) {
                     }
 
                   `}</style>
-                  {targetsPanelOpen && typeof document !== "undefined"
+                  {targetsPanelOpen && settingsPortalHost
                     ? createPortal(
                         <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/60 p-4" onMouseDown={() => setTargetsPanelOpen(false)}>
                           <div className="w-full max-w-md rounded-2xl border border-sky-300/20 bg-[#071a31] p-5 shadow-2xl" onMouseDown={(e) => e.stopPropagation()}>
@@ -5618,7 +5629,7 @@ if (closedNow.length) {
                             </div>
                           </div>
                         </div>,
-                        document.body
+                        settingsPortalHost
                       )
                     : null}
                 </div>
@@ -5684,6 +5695,7 @@ if (closedNow.length) {
                   renkoCandles={effectiveRenkoCandles as any}
                   renkoSourceTf={renkoSource === "M1" || renkoSource === "M5" ? renkoSource : tf}
                   renkoBoxSize={renkoBoxSize > 0 ? renkoBoxSize : undefined}
+                  renkoPmoFilter={renkoPmoFilter}
                   showTradeLines={!!scannerChartLevels}
                   levels={scannerChartLevels}
                   highlightTime={highlightTime}
@@ -5707,7 +5719,7 @@ if (closedNow.length) {
                 <OscillatorPanels
                   snapshot={oscillatorSnapshot?.key === chartSyncKey(selected.symbol, tf, renko, heikinAshi) ? oscillatorSnapshot : null}
                   active={activeOscillators}
-                  maxPlotHeight={oscillatorPlotCap || undefined}
+                  autoPlotHeight={oscillatorAutoPlotHeight || undefined}
                   crosshairTime={oscillatorExternalTime ?? oscillatorCrosshairTime}
                   onCrosshairTimeChange={t=>{setOscillatorExternalTime(t);setOscillatorCrosshairTime(t);}}
                   onRemove={n => setActiveOscillators(p => p.filter(x => x !== n))}
@@ -5883,14 +5895,14 @@ closedTrades.map((t) => (
 
       <div className="hidden">{flashKey}</div>
     
-      {renkoPanelOpen ? (
-        <div className="fixed inset-0 z-[119] flex items-start justify-center overflow-y-auto bg-black/25 p-2 pt-16 backdrop-blur-[2px] sm:justify-end sm:p-4 sm:pt-20">
-          <div className="w-full max-w-[620px] overflow-hidden rounded-[18px] sm:rounded-[22px] border border-emerald-300/35 bg-[#07182c] text-white shadow-[0_30px_90px_rgba(0,0,0,.55),0_0_35px_rgba(34,197,94,.10)]">
-            <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
+      {renkoPanelOpen && settingsPortalHost ? createPortal(
+        <div className="fixed inset-0 z-[11001] flex items-start justify-center overflow-y-auto bg-black/25 p-2 pt-16 backdrop-blur-[2px] sm:justify-end sm:p-4 sm:pt-20">
+          <div className="flex max-h-[calc(100dvh-5rem)] w-full max-w-[620px] flex-col overflow-hidden rounded-[18px] sm:max-h-[calc(100dvh-6rem)] sm:rounded-[22px] border border-emerald-300/35 bg-[#07182c] text-white shadow-[0_30px_90px_rgba(0,0,0,.55),0_0_35px_rgba(34,197,94,.10)]">
+            <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-5 py-4">
               <div>
                 <div className="text-lg font-black">Renko</div>
                 <div className="mt-0.5 text-[11px] text-sky-100/45">
-                  Ustawienia wielkości cegły Renko
+                  Wielkość cegły i potwierdzenie formacji
                 </div>
               </div>
 
@@ -5903,7 +5915,7 @@ closedTrades.map((t) => (
               </button>
             </div>
 
-            <div className="p-5">
+            <div data-renko-settings-scroll className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-5">
               <div className="mb-5">
                 <div className="mb-3 text-[10px] font-black uppercase tracking-[.15em] text-sky-100/35">
                   Tryb Box Size
@@ -5922,7 +5934,7 @@ closedTrades.map((t) => (
                   >
                     <div className="text-sm font-black">AUTO ATR</div>
                     <div className="mt-1 text-[10px] leading-4 opacity-60">
-                      ATR(14) × 0.8, minimum 0.1% ceny — jak w dotychczasowym RENKO AUTO.
+                      ATR(14) × 0.8, stała wielkość cegły po wczytaniu wykresu.
                     </div>
                   </button>
 
@@ -5969,7 +5981,7 @@ closedTrades.map((t) => (
                   ))}
                 </div>
                 <div className="mt-3 text-[10px] leading-4 text-sky-100/40">
-                  Domyślnie M1 — np. wykres M15 może wyświetlać Renko budowane z danych M1.
+                  Źródło M1 pozwala budować Renko ze świec M1 również na wykresie M15.
                 </div>
               </div>
 
@@ -6000,19 +6012,30 @@ closedTrades.map((t) => (
                 </div>
               </div>
 
-              <div className="mt-4 rounded-xl border border-emerald-300/15 bg-emerald-500/[0.045] px-3 py-2.5 text-[10px] leading-4 text-sky-100/50">
-                AUTO ATR jest najlepszy, gdy przełączasz instrumenty i interwały.
-                Manual przydaje się, gdy chcesz zawsze identyczny Box Size.
-              </div>
+              <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-xl border border-white/10 bg-white/[0.025] px-3 py-2.5">
+                <input
+                  type="checkbox"
+                  checked={renkoDraftPmoFilter}
+                  onChange={(e) => setRenkoDraftPmoFilter(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-emerald-400"
+                />
+                <span>
+                  <span className="block text-xs font-bold text-sky-100">Filtr PMO 35/20/10 – tylko Renko</span>
+                  <span className="mt-1 block text-[10px] leading-4 text-sky-100/55">
+                    Opcjonalnie ogranicza formacje BUY/SELL do zgodnego momentum. Nie zmienia Candles, HA ani skanera AUTO 4/4.
+                  </span>
+                </span>
+              </label>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#061425] px-5 py-4">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#061425] px-5 py-4">
               <button
                 type="button"
                 onClick={() => {
                   setRenkoDraftMode("AUTO");
                   setRenkoDraftBoxSize(0);
                   setRenkoDraftSource("M1");
+                  setRenkoDraftPmoFilter(false);
                 }}
                 className="rounded-xl border border-white/10 bg-white/[0.035] px-4 py-2 text-sm font-bold text-sky-100/75 transition hover:bg-white/[0.07] hover:text-white"
               >
@@ -6038,6 +6061,8 @@ closedTrades.map((t) => (
 
                     setRenkoBoxSize(nextBox);
                     setRenkoSource(renkoDraftSource);
+                    setRenkoPmoFilter(renkoDraftPmoFilter);
+                    try { window.localStorage.setItem("fxtrade:renko:pmo-filter-v1", String(renkoDraftPmoFilter)); } catch {}
                     setRenko(true);
                     setHeikinAshi(false);
                     setRenkoPanelOpen(false);
@@ -6049,11 +6074,11 @@ closedTrades.map((t) => (
               </div>
             </div>
           </div>
-        </div>
+        </div>, settingsPortalHost
       ) : null}
 
-      {supertrendPanelOpen ? (
-        <div className="fixed inset-0 z-[120] flex items-start justify-end bg-black/25 p-4 pt-20 backdrop-blur-[2px]">
+      {supertrendPanelOpen && settingsPortalHost ? createPortal(
+        <div className="fixed inset-0 z-[11001] flex items-start justify-end overflow-y-auto bg-black/25 p-4 pt-20 backdrop-blur-[2px]">
           <div className="w-full max-w-[760px] overflow-hidden rounded-[22px] border border-emerald-300/35 bg-[#07182c] text-white shadow-[0_30px_90px_rgba(0,0,0,.55),0_0_35px_rgba(34,197,94,.10)]">
             <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
               <div>
@@ -6284,7 +6309,7 @@ closedTrades.map((t) => (
               </div>
             </div>
           </div>
-        </div>
+        </div>, settingsPortalHost
       ) : null}
 
 </main>

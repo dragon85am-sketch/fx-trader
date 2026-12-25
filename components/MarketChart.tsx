@@ -94,6 +94,7 @@ type Props = {
   renkoCandles?: CandlestickData[];
   renkoSourceTf?: string;
   renkoBoxSize?: number;
+  renkoPmoFilter?: boolean;
   showTradeLines?: boolean;
   levels?: Levels;
   height?: number;
@@ -730,6 +731,7 @@ type CandlePattern = {
   label: string;
   side: "BUY" | "SELL" | "NEUTRAL";
   price: number;
+  structureBoundary: number; // preceding HH (BUY) or LL (SELL)
 };
 
 const FORMATION_EMA_PERIOD = 200;
@@ -793,13 +795,14 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
     if (isSwingLow(i)) lows.push(i);
   }
 
-  const pushPivot = (idx: number, side: "BUY" | "SELL") => {
+  const pushPivot = (idx: number, side: "BUY" | "SELL", structureBoundary: number) => {
     out.push({
       time: candles[idx].time as UTCTimestamp,
       confirmedThrough: candles[idx + SWING].time as UTCTimestamp,
       label: side,
       side,
       price: side === "BUY" ? low(idx) : high(idx),
+      structureBoundary,
     });
   };
 
@@ -818,7 +821,7 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
     const previousHighIdx = highs[highPos - 1];
     if (hhIdx <= prevLowIdx || !(high(hhIdx) > high(previousHighIdx))) continue;
     if (!(low(hlIdx) > low(prevLowIdx))) continue;
-    if (passesEmaFilter(hlIdx, "BUY")) pushPivot(hlIdx, "BUY");
+    if (passesEmaFilter(hlIdx, "BUY")) pushPivot(hlIdx, "BUY", high(hhIdx));
   }
 
   // SELL: previous swing high -> LL -> LH, symmetrical confirmation.
@@ -832,10 +835,10 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
     const previousLowIdx = lows[lowPos - 1];
     if (llIdx <= prevHighIdx || !(low(llIdx) < low(previousLowIdx))) continue;
     if (!(high(lhIdx) < high(prevHighIdx))) continue;
-    if (passesEmaFilter(lhIdx, "SELL")) pushPivot(lhIdx, "SELL");
+    if (passesEmaFilter(lhIdx, "SELL")) pushPivot(lhIdx, "SELL", low(llIdx));
   }
 
-  return out.sort((a, b) => Number(a.time) - Number(b.time)).slice(-40);
+  return out.sort((a, b) => Number(a.time) - Number(b.time));
 }
 
 /* =========================
@@ -844,18 +847,83 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
 ========================= */
 type FormationPlacement = { signal: CandlePattern; bar: CandlestickData };
 
+// Wilder ATR / ADX / directional movement on real closed OHLC.
+function formationTrendMetrics(raw: CandlestickData[]) {
+  const period = 14;
+  const atr: number[] = Array(raw.length).fill(NaN);
+  const adx: number[] = Array(raw.length).fill(NaN);
+  const plusDI: number[] = Array(raw.length).fill(NaN);
+  const minusDI: number[] = Array(raw.length).fill(NaN);
+  let trSum = 0, plusSum = 0, minusSum = 0, dxSum = 0, dxCount = 0;
+  let previousAdx = NaN;
+  for (let i = 1; i < raw.length; i++) {
+    const high = Number(raw[i].high), low = Number(raw[i].low);
+    const prevHigh = Number(raw[i - 1].high), prevLow = Number(raw[i - 1].low);
+    const prevClose = Number(raw[i - 1].close);
+    const tr = Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose));
+    const up = high - prevHigh, down = prevLow - low;
+    const plus = up > down && up > 0 ? up : 0;
+    const minus = down > up && down > 0 ? down : 0;
+    if (i <= period) {
+      trSum += tr; plusSum += plus; minusSum += minus;
+      if (i < period) continue;
+    } else {
+      trSum += tr - trSum / period;
+      plusSum += plus - plusSum / period;
+      minusSum += minus - minusSum / period;
+    }
+    atr[i] = trSum / period;
+    const p = trSum > 0 ? 100 * plusSum / trSum : 0;
+    const m = trSum > 0 ? 100 * minusSum / trSum : 0;
+    plusDI[i] = p; minusDI[i] = m;
+    const dx = p + m > 0 ? 100 * Math.abs(p - m) / (p + m) : 0;
+    if (dxCount < period) {
+      dxSum += dx; dxCount++;
+      if (dxCount === period) previousAdx = dxSum / period;
+    } else {
+      previousAdx = (previousAdx * (period - 1) + dx) / period;
+    }
+    adx[i] = previousAdx;
+  }
+  return { atr, adx, plusDI, minusDI };
+}
+
+// The optional PMO filter uses the fixed, backtested 35/20/10 settings.
+// Compute only from completed Renko bricks, never the live forming brick.
+function renkoFormationPmo(completed: CandlestickData[]) {
+  const close = completed.map(b => Number(b.close));
+  const roc = close.map((v, i) => i && close[i - 1] !== 0 ? 100 * (v / close[i - 1] - 1) : 0);
+  const smooth = (values: number[], period: number) => {
+    const out: number[] = [];
+    const k = 2 / period;
+    values.forEach((v, i) => out.push(i ? out[i - 1] + k * (v - out[i - 1]) : v));
+    return out;
+  };
+  const pmo = smooth(smooth(roc, 35).map(v => 10 * v), 20);
+  const signal = calcEMA(pmo, 10);
+  return { pmo, signal };
+}
+
+function renkoPmoConfirms(metrics: ReturnType<typeof renkoFormationPmo>, index: number, side: CandlePattern["side"]) {
+  if (index < 70 || (side !== "BUY" && side !== "SELL")) return false;
+  const sign = side === "BUY" ? 1 : -1;
+  const { pmo, signal } = metrics;
+  return sign * (pmo[index] - signal[index]) > 0 && sign * (pmo[index] - pmo[index - 1]) > 0;
+}
+
 function projectFormationSignals(
   candles: CandlestickData[],
   signals: CandlePattern[],
   renko: boolean,
   tf?: string,
   raw: CandlestickData[] = [],
-  sourceTf: string | undefined = tf
+  sourceTf: string | undefined = tf,
+  usePmoFilter = false
 ): FormationPlacement[] {
   if (!candles.length || !signals.length) return [];
   const out: FormationPlacement[] = [];
   if (!renko) {
-    for (const signal of signals) {
+    for (const signal of signals.slice(-40)) {
       const target = Number(signal.time);
       let lo = 0;
       let hi = candles.length;
@@ -870,65 +938,143 @@ function projectFormationSignals(
     return out;
   }
 
-  // Raw OHLC remains the single signal source. A Renko brick is only a
-  // presentation anchor when it confirms the same direction, within the
-  // original pivot's confirmation window. Never attach to stale/opposite bars.
+  // SELECTIVE RENKO: the canonical OHLC pattern is still the only
+  // signal identity. Extra filters suppress weak, late and duplicate labels.
   const seconds = FORMATION_TF_SECONDS[(tf ?? "").toUpperCase()];
   const sourceSeconds = FORMATION_TF_SECONDS[(sourceTf ?? "").toUpperCase()];
-  if (!seconds || !sourceSeconds || raw.length < FORMATION_EMA_PERIOD) return out;
-  const bars = candles as FormationDisplayBar[];
-  const sourceTime = (b: FormationDisplayBar) => Number(b.renkoSourceTime ?? b.time);
-  const completed = bars.filter(b => !b.renkoForming && Number.isFinite(sourceTime(b)));
-  const ema = calcEMA(raw.map(c => toNum(c.close)), FORMATION_EMA_PERIOD);
+  const slopeLookback = 10;
+  if (!seconds || !sourceSeconds || raw.length < FORMATION_EMA_PERIOD + slopeLookback) return out;
   const now = Date.now() / 1000;
-  const used = new Set<number>();
+  const sourceTime = (b: FormationDisplayBar) => Number(b.renkoSourceTime ?? b.time);
+  const completed = (candles as FormationDisplayBar[]).filter(b =>
+    !b.renkoForming && Number.isFinite(sourceTime(b)) && sourceTime(b) + sourceSeconds <= now);
+  const pmoMetrics = usePmoFilter ? renkoFormationPmo(completed) : null;
+  const closes = raw.map(c => Number(c.close));
+  const ema = calcEMA(closes, FORMATION_EMA_PERIOD);
+  const ema50 = calcEMA(closes, 50);
+  const { atr, adx, plusDI, minusDI } = formationTrendMetrics(raw);
+  const rawIndexAt = (t: number) => {
+    let l = 0, h = raw.length;
+    while (l < h) {
+      const mid = Math.floor((l + h) / 2);
+      if (Number(raw[mid].time) <= t) l = mid + 1;
+      else h = mid;
+    }
+    return l - 1;
+  };
+  // Only fully closed raw candles may affect a brick. Especially important
+  // when M1 Renko is displayed over M5/M15/H1 raw OHLC.
+  const closedRawIndexAt = (t: number) => rawIndexAt(t - seconds);
+  const aligned = (j: number, sign: number, requireStrength = false) => {
+    if (j < FORMATION_EMA_PERIOD - 1 + slopeLookback || j >= raw.length) return false;
+    const slow = ema[j], fast = ema50[j], older = ema[j - slopeLookback], volatility = atr[j];
+    if (![slow, fast, older, volatility, closes[j]].every(Number.isFinite) || volatility <= 0) return false;
+    if (sign * (fast - slow) < 0.30 * volatility ||
+        sign * (slow - older) < 0.10 * volatility ||
+        sign * (fast - ema50[j - 5]) <= 0) return false;
+    if (!requireStrength) return true;
+    return sign * (closes[j] - fast) > 0 &&
+      Number.isFinite(adx[j]) && adx[j] >= 20 &&
+      sign * (plusDI[j] - minusDI[j]) >= 3;
+  };
+  const dir = (bar: FormationDisplayBar) => Math.sign(bar.close - bar.open);
+  // A run identifies one wave, independent of how many raw signals map to it.
+  const runStart: number[] = [];
+  for (let i = 0; i < completed.length; i++) {
+    runStart[i] = i > 0 && dir(completed[i]) === dir(completed[i - 1]) ? runStart[i - 1] : i;
+  }
+  const candidates: Array<{
+    signal: CandlePattern; bar: FormationDisplayBar; index: number;
+    wave: number; rawIndex: number; box: number;
+  }> = [];
 
   for (const signal of signals) {
     if (signal.side !== "BUY" && signal.side !== "SELL") continue;
-    const from = Number(signal.time);
-    const end = Number(signal.confirmedThrough) + seconds;
-    if (!Number.isFinite(from) || !Number.isFinite(end) || end > now || end <= from) continue;
-
-    // First potential brick at or after the canonical pivot, not the last
-    // brick before it. Source timestamps, not fabricated +1s display times.
-    let lo = 0;
-    let hi = completed.length;
+    const from = Number(signal.time), confirmedAt = Number(signal.confirmedThrough);
+    const end = confirmedAt + seconds;
+    if (!Number.isFinite(from) || !Number.isFinite(end) || end > now || end <= from ||
+        !Number.isFinite(signal.structureBoundary)) continue;
+    const sign = signal.side === "BUY" ? 1 : -1;
+    const p = rawIndexAt(from), c = rawIndexAt(confirmedAt);
+    if (Number(raw[p]?.time) !== from || Number(raw[c]?.time) !== confirmedAt ||
+        !aligned(p, sign) || !aligned(c, sign, true)) continue;
+    // Do not miss a slower Renko confirmation, but never move a signal to
+    // an unrelated later swing. Max two raw intervals after OHLC confirmation.
+    const expiry = end + 2 * seconds;
+    let lo = 0, hi = completed.length;
     while (lo < hi) {
       const mid = Math.floor((lo + hi) / 2);
       if (sourceTime(completed[mid]) < from) lo = mid + 1;
       else hi = mid;
     }
-
-    for (let i = Math.max(1, lo); i < completed.length; i++) {
+    for (let i = lo; i < completed.length; i++) {
       const bar = completed[i];
-      const prev = completed[i - 1];
-      const t = sourceTime(bar);
-      if (t + sourceSeconds > end || t + sourceSeconds > now) break;
-      if (used.has(Number(bar.time))) continue;
-      const isBuy = signal.side === "BUY";
-      const reversal = isBuy
-        ? prev.close < prev.open && bar.close > bar.open
-        : prev.close > prev.open && bar.close < bar.open;
-      if (!reversal) continue;
-
-      // Same raw EMA value used by the displayed EMA line at this brick's
-      // source time. Require the entire visible brick on the proper side.
-      let l = 0, h = raw.length;
-      while (l < h) {
-        const mid = Math.floor((l + h) / 2);
-        if (Number(raw[mid].time) <= t) l = mid + 1;
-        else h = mid;
+      const closedAt = sourceTime(bar) + sourceSeconds;
+      if (closedAt > expiry) break;
+      // Anchor only on the last brick of a source interval; several bricks
+      // produced by one price update became known at the same time.
+      if (i + 1 < completed.length && sourceTime(completed[i + 1]) === sourceTime(bar)) continue;
+      if (closedAt < end || dir(bar) !== sign) continue;
+      const start = runStart[i], runLength = i - start + 1;
+      // Two opposing bricks (a real correction), then two to four continuation
+      // bricks from at least two closed source intervals. An old run or
+      // multiple bricks from just one price observation cannot confirm.
+      if (start < 2 || start < lo || runLength < 2 || runLength > 4 ||
+          dir(completed[start - 1]) !== -sign ||
+          start - runStart[start - 1] < 2 ||
+          sourceTime(completed[start]) >= sourceTime(bar)) continue;
+      const j = closedRawIndexAt(closedAt);
+      if (j < c || !aligned(j, sign, true)) continue;
+      const box = Math.abs(bar.close - bar.open);
+      if (!(box > 0)) continue;
+      // No entry-chasing: leave space before the preceding HH/LL. The
+      // canonical pullback must still be a pullback, not a late breakout.
+      if (sign * (signal.structureBoundary - bar.close) < box * 0.75) continue;
+      // Full first and second continuation bricks must be on the correct
+      // side of the EMA200 known when their source intervals closed.
+      let valid = true;
+      for (let k = start; k <= i; k++) {
+        const b = completed[k];
+        const e = closedRawIndexAt(sourceTime(b) + sourceSeconds);
+        if (!aligned(e, sign) || (sign === 1 ? b.low <= ema[e] : b.high >= ema[e])) {
+          valid = false; break;
+        }
       }
-      const j = l - 1;
-      if (j < FORMATION_EMA_PERIOD - 1 || !Number.isFinite(ema[j])) continue;
-      if (isBuy ? !(bar.low > ema[j]) : !(bar.high < ema[j])) continue;
-      out.push({ signal, bar });
-      used.add(Number(bar.time));
+      if (!valid) continue;
+      // A completed opposite brick between the canonical pivot and the
+      // selected reversal is normal; a failed prior recovery after the pivot
+      // invalidates this particular setup instead of moving it to a new wave.
+      if (completed.slice(lo, start).some(b => dir(b) === sign)) continue;
+      candidates.push({ signal, bar, index: i, wave: start, rawIndex: j, box });
       break;
     }
   }
 
-  return out;
+  // Chronological acceptance, not raw pivot order. One label per wave;
+  // 10 closed raw bars AND 6 new bricks before another label. Closely
+  // spaced same-side setups additionally need a genuine new HH/LL.
+  candidates.sort((a, b) => a.index - b.index || Number(a.signal.time) - Number(b.signal.time));
+  let previous: (typeof candidates)[number] | undefined;
+  const usedWaves = new Set<number>();
+  for (const candidate of candidates) {
+    // Match the backtest: filter the first eligible candidate before cooldown.
+    // Do not move a rejected signal to a later brick.
+    if (pmoMetrics && !renkoPmoConfirms(pmoMetrics, candidate.index, candidate.signal.side)) continue;
+    if (usedWaves.has(candidate.wave)) continue;
+    if (previous) {
+      const rawGap = candidate.rawIndex - previous.rawIndex;
+      if (rawGap < 10 || candidate.index - previous.index < 6) continue;
+      if (rawGap <= 30 && candidate.signal.side === previous.signal.side) {
+        const sign = candidate.signal.side === "BUY" ? 1 : -1;
+        if (sign * (candidate.signal.structureBoundary - previous.signal.structureBoundary) <
+            Math.max(candidate.box, previous.box)) continue;
+      }
+    }
+    usedWaves.add(candidate.wave);
+    out.push({ signal: candidate.signal, bar: candidate.bar });
+    previous = candidate;
+  }
+  return out.slice(-40);
 }
 
 // Keep the EMA-200 display aligned with the raw OHLC filter in every chart mode.
@@ -1059,6 +1205,7 @@ export default function MarketChart({
   renkoCandles = [],
   renkoSourceTf,
   renkoBoxSize,
+  renkoPmoFilter = false,
   showTradeLines = false,
   levels,
   height = 430,
@@ -2714,7 +2861,7 @@ kineticScroll: {
     } catch {}
 
     const placements = patternsEnabled
-      ? projectFormationSignals(safeForChart, getFormationSignals(safeRaw), renko, tf, safeRaw, renkoCandles.length ? renkoSourceTf ?? tf : tf)
+      ? projectFormationSignals(safeForChart, getFormationSignals(safeRaw), renko, tf, safeRaw, renkoCandles.length ? renkoSourceTf ?? tf : tf, renkoPmoFilter)
       : [];
     formationPlacementsRef.current = placements;
 
@@ -3016,6 +3163,7 @@ kineticScroll: {
     renko,
     renkoCandles,
     renkoSourceTf,
+    renkoPmoFilter,
     renkoBoxSize,
     currentRenkoBox,
     patternsEnabled,
@@ -3115,7 +3263,7 @@ kineticScroll: {
       displayCacheRef.current = renkoData;
 
       const placements = patternsEnabled
-        ? projectFormationSignals(renkoData, getFormationSignals(safeRaw), true, tf, safeRaw, renkoCandles.length ? renkoSourceTf ?? tf : tf)
+        ? projectFormationSignals(renkoData, getFormationSignals(safeRaw), true, tf, safeRaw, renkoCandles.length ? renkoSourceTf ?? tf : tf, renkoPmoFilter)
         : [];
       const labelsChanged = formationPlacementsChanged(formationPlacementsRef.current, placements);
       formationPlacementsRef.current = placements;
@@ -3274,6 +3422,7 @@ kineticScroll: {
     heikinAshi,
     renko,
     renkoSourceTf,
+    renkoPmoFilter,
     currentRenkoBox,
     followOnTick,
     detached,

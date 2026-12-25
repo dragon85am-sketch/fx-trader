@@ -10,7 +10,7 @@ const avg = (a:number[]) => a.reduce((s,v)=>s+v,0)/a.length;
 const ema = (a:number[],n:number) => {const out:number[]=[]; const k=2/(n+1); a.forEach((v,i)=>out.push(i?out[i-1]+k*(v-out[i-1]):v));return out;};
 const rolling=(a:number[],n:number,fn:(x:number[])=>number)=>a.map((_,i)=>i+1<n?NaN:fn(a.slice(i+1-n,i+1)));
 const divide=(a:number,b:number)=>b===0?0:a/b;
-export type OscillatorSettings = { panelHeight?:number; fallingColor?:string; period:number; fast:number; slow:number; signal:number; smooth:number; lower:number; upper:number; color:string; lineWidth:number; signalWidth:number; histogramWidth:number; signalColor:string; levelWidth:number; levelStyle:"solid"|"dashed"|"dotted"; levelColor:string; showLevels:boolean };
+export type OscillatorSettings = { panelHeight?:number; manualPanelHeight?:number; fallingColor?:string; period:number; fast:number; slow:number; signal:number; smooth:number; lower:number; upper:number; color:string; lineWidth:number; signalWidth:number; histogramWidth:number; signalColor:string; levelWidth:number; levelStyle:"solid"|"dashed"|"dotted"; levelColor:string; showLevels:boolean };
 export const defaultOscillatorSettings: OscillatorSettings = {period:14,fast:12,slow:26,signal:9,smooth:3,lower:30,upper:70,color:"",lineWidth:2,signalWidth:2,histogramWidth:2,signalColor:"",levelWidth:1,levelStyle:"dashed",levelColor:"#64748b",showLevels:true};
 export const defaultsFor = (name:OscillatorName):OscillatorSettings => ({...defaultOscillatorSettings,...(name==="Awesome Oscillator"?{fast:5,slow:34}:name==="Price Momentum Oscillator"?{fast:35,slow:20,signal:10,fallingColor:"#f97316"}:{})});
 const clampPeriod=(n:number)=>Math.max(1,Math.min(300,Math.round(Number(n)||14)));
@@ -52,7 +52,73 @@ export function calculate(name:OscillatorName,c:Candle[],settings:OscillatorSett
  const ta=smooth(tr),p=smooth(pd).map((v,i)=>100*divide(v,ta[i])),m=smooth(md).map((v,i)=>100*divide(v,ta[i]));
  const dx=p.map((v,i)=>100*divide(Math.abs(v-m[i]),v+m[i]));return {lines:[smooth(dx),p,m],colors:["#fbbf24","#34d399","#f87171"],levels:[22]};
 }
-export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCrosshairTimeChange,maxPlotHeight}:{snapshot:OscillatorChartSnapshot|null;active:OscillatorName[];onRemove:(n:OscillatorName)=>void;crosshairTime?:number|null;onCrosshairTimeChange?:(time:number|null)=>void;maxPlotHeight?:number}) {
+// The viewport fit is a default only. Explicit resizing is independent of it.
+const OSC_MIN_HEIGHT = 64;
+const OSC_MAX_HEIGHT = 600;
+const clampOscHeight = (height:number) => Math.round(Math.max(OSC_MIN_HEIGHT, Math.min(OSC_MAX_HEIGHT, Number.isFinite(height) ? height : 200)));
+
+function OscillatorResizeHandle({name,height,onResize,onCommit,onReset}:{
+  name:OscillatorName; height:number; onResize:(h:number)=>void; onCommit:(h:number)=>void; onReset:()=>void;
+}) {
+  const grip=React.useRef<HTMLDivElement>(null);
+  const drag=React.useRef<{id:number;y:number;height:number;grow:boolean;frame:number}|null>(null);
+  const callbacks=React.useRef({onResize,onCommit});
+  callbacks.current={onResize,onCommit};
+  const adjust=(h:number)=>{
+    const d=drag.current;
+    if(!d)return;
+    const next=clampOscHeight(h);
+    if(next!==d.height){d.height=next;callbacks.current.onResize(next);}
+  };
+  const finish=()=>{
+    const d=drag.current;
+    if(!d)return;
+    drag.current=null;
+    cancelAnimationFrame(d.frame);
+    callbacks.current.onCommit(d.height);
+  };
+  React.useEffect(()=>()=>{const d=drag.current;if(d)cancelAnimationFrame(d.frame);},[]);
+  const edgeScroll=()=>{
+    const d=drag.current;
+    if(!d)return;
+    // At the bottom of the screen keep extending while the pointer is held
+    // at the edge after a downward drag. Reveal the new handle in fullscreen
+    // or in the regular document without changing the price-chart height.
+    if(d.grow && d.y>=window.innerHeight-24 && d.height<OSC_MAX_HEIGHT){
+      adjust(d.height+4);
+      grip.current?.scrollIntoView({block:"nearest",inline:"nearest"});
+    }
+    d.frame=requestAnimationFrame(edgeScroll);
+  };
+  return <div ref={grip} className="flex h-5 items-center justify-center border-t border-sky-400/20 bg-sky-400/[0.025] hover:bg-sky-400/15 focus-visible:bg-sky-400/15 cursor-ns-resize touch-none select-none"
+    role="separator" aria-orientation="horizontal" tabIndex={0} aria-label={`Wysokość ${name}`}
+    aria-valuemin={OSC_MIN_HEIGHT} aria-valuemax={OSC_MAX_HEIGHT} aria-valuenow={height}
+    title="Przeciągnij w dół lub w górę • dwuklik: dopasuj automatycznie"
+    onPointerDown={e=>{
+      if(e.button!==0 || drag.current)return;
+      e.preventDefault();e.stopPropagation();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      drag.current={id:e.pointerId,y:e.clientY,height,grow:false,frame:0};
+      drag.current.frame=requestAnimationFrame(edgeScroll);
+    }}
+    onPointerMove={e=>{
+      const d=drag.current;if(!d||d.id!==e.pointerId)return;
+      e.preventDefault();e.stopPropagation();
+      const delta=e.clientY-d.y;
+      if(delta!==0){d.grow=delta>0;d.y=e.clientY;adjust(d.height+delta);}
+    }}
+    onPointerUp={e=>{if(drag.current?.id!==e.pointerId)return;finish();if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}}
+    onPointerCancel={finish} onLostPointerCapture={finish}
+    onDoubleClick={e=>{e.preventDefault();onReset();}}
+    onKeyDown={e=>{
+      const next=e.key==="ArrowDown"?height+20:e.key==="ArrowUp"?height-20:e.key==="Home"?OSC_MIN_HEIGHT:e.key==="End"?OSC_MAX_HEIGHT:null;
+      if(next!==null){e.preventDefault();e.stopPropagation();onCommit(clampOscHeight(next));}
+    }}>
+    <span className="h-1 w-12 rounded-full bg-sky-100/65" aria-hidden="true"/>
+  </div>;
+}
+
+export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCrosshairTimeChange,autoPlotHeight}:{snapshot:OscillatorChartSnapshot|null;active:OscillatorName[];onRemove:(n:OscillatorName)=>void;crosshairTime?:number|null;onCrosshairTimeChange?:(time:number|null)=>void;autoPlotHeight?:number}) {
  const candles = snapshot?.candles ?? EMPTY_CANDLES;
  const panelsRef = React.useRef<HTMLDivElement>(null);
  const [projection,setProjection]=React.useState<SyncProjection|null>(null);
@@ -80,6 +146,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
    return ()=>{observer.disconnect();window.removeEventListener('resize',measure);};
  },[chartAnchor,chartWidth,chartPlotOffset,hasPlot,active.length]);
  const [settings,setSettings]=React.useState<Partial<Record<OscillatorName,OscillatorSettings>>>({});
+ const [resizingHeights,setResizingHeights]=React.useState<Partial<Record<OscillatorName,number>>>({});
  const [editing,setEditing]=React.useState<OscillatorName|null>(null);
  React.useEffect(()=>{try{const saved=localStorage.getItem("fx-scanner-oscillator-settings-v1");if(saved)setSettings(JSON.parse(saved));}catch{}},[]);
  const change=(name:OscillatorName,patch:Partial<OscillatorSettings>)=>setSettings(prev=>{const next={...prev,[name]:{...defaultsFor(name),...prev[name],...patch}};try{localStorage.setItem("fx-scanner-oscillator-settings-v1",JSON.stringify(next));}catch{}return next;});
@@ -87,7 +154,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
  if(!active.length)return null;
  return <div ref={panelsRef} data-oscillator-sync="v2" className="mt-2 w-full min-w-0 space-y-2" aria-label="Panele oscylatorów">
  {data.map(({name,calc,config})=>{
-  const width=Math.max(1,projection?.width ?? snapshot?.chartWidth ?? 900),height=Math.min(maxPlotHeight ?? 400,Math.max(120,Math.min(400,Number(config.panelHeight)||200))),pad=8;
+  const width=Math.max(1,projection?.width ?? snapshot?.chartWidth ?? 900),height=clampOscHeight(resizingHeights[name] ?? config.manualPanelHeight ?? autoPlotHeight ?? 200),pad=8;
   const [plotLeft,plotRight]=projection&&snapshot?syncClipBounds(projection,snapshot):[0,0];
   // Draw only within the main chart plot, not inside its price-axis margin.
   const plotWidth=Math.max(0,plotRight-plotLeft);
@@ -129,6 +196,11 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
   return <div key={name} className="overflow-hidden rounded-xl border border-sky-400/25 bg-[#081426]">
     <div className="flex items-center justify-between border-b border-sky-400/10 px-3 py-1.5"><span className="text-xs font-bold text-slate-100">{name} <span title="Universal Oscillator Sync V2" className="ml-1 text-[9px] font-normal text-slate-400">SYNC V2</span> <span className="ml-2 text-cyan-300">{Number.isFinite(last)?last.toFixed(name==="Price Momentum Oscillator"?4:2):'—'}</span></span><div className="flex items-center gap-2"><button type="button" onClick={()=>setEditing(v=>v===name?null:name)} title={`Ustawienia ${name}`} aria-label={`Ustawienia ${name}`} className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white">⚙</button><button type="button" onClick={()=>onRemove(name)} title={`Usuń ${name}`} className="rounded px-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label={`Usuń ${name}`}>×</button></div></div>
     {editing===name&&<div className="flex flex-wrap items-end gap-3 border-b border-sky-400/20 bg-[#10243e] p-3">
+      <label className="flex flex-col gap-1 text-[11px] text-slate-300">Wysokość panelu (px)
+        <input type="range" min={OSC_MIN_HEIGHT} max={OSC_MAX_HEIGHT} step={4} value={height} onChange={e=>change(name,{manualPanelHeight:clampOscHeight(Number(e.target.value))})} className="w-32 accent-sky-400" />
+        <span>{height} px</span>
+      </label>
+      <button type="button" className="rounded border border-sky-400/30 px-2 py-1.5 text-xs text-sky-100" onClick={()=>change(name,{manualPanelHeight:undefined})}>Dopasuj automatycznie</button>
       {([...(name==="Price Momentum Oscillator"?[]:["period"]),...(hasSignal?["fast","slow"]:[]),...(["MACD","OsMA","Price Momentum Oscillator"].includes(name)?["signal"]:[]),...(name==="Stochastic"?["smooth"]:[]),...(hasLevels?["lower","upper"]:[])] as OscillatorNumericSetting[]).map(key=><label key={key} className="flex flex-col gap-1 text-[11px] text-slate-300"><span>{{period:"Okres",fast:"Fast",slow:"Slow",signal:"Signal",smooth:"Wygładzanie",lower:"Poziom dolny",upper:"Poziom górny"}[key]}</span><input type="number" min={key==="lower"||key==="upper"?-200:1} max={key==="lower"||key==="upper"?200:300} value={config[key]} onChange={e=>change(name,{[key]:Number(e.target.value)})} className="w-20 rounded border border-sky-400/30 bg-[#071426] px-2 py-1.5 text-white"/></label>)}
       <label className="flex flex-col gap-1 text-[11px] text-slate-300">Kolor<input type="color" value={config.color||calc.colors[0]} onChange={e=>change(name,{color:e.target.value})} className="h-8 w-12 cursor-pointer rounded bg-transparent"/></label>
       {name==="Price Momentum Oscillator"&&<label className="flex flex-col gap-1 text-[11px] text-slate-300">Kolor spadku<input type="color" value={config.fallingColor||"#f97316"} onChange={e=>change(name,{fallingColor:e.target.value})}/></label>}
@@ -153,7 +225,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
       <button type="button" className="rounded border border-sky-400/30 px-3 py-1.5 text-xs text-slate-200" onClick={()=>change(name,defaultsFor(name))}>Reset</button>
       <button type="button" className="rounded bg-sky-600 px-3 py-1.5 text-xs text-white" onClick={()=>setEditing(null)}>Gotowe</button>
     </div>}
-    {!snapshot||!candles.length||snapshot.plotWidth<=0?<p className="p-4 text-xs text-slate-400">Oczekiwanie na dane wykresu...</p>:<svg data-oscillator-plot="true" onMouseMove={e=>{const rect=e.currentTarget.getBoundingClientRect();const px=(e.clientX-rect.left)*width/Math.max(1,rect.width);onCrosshairTimeChange?.(projection?syncTimeAtX(snapshot,syncUnprojectX(projection,px)):null);}} onMouseLeave={()=>onCrosshairTimeChange?.(null)} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block w-full" style={{height}} role="img" aria-label={`Wykres ${name}`}>
+    {!snapshot||!candles.length||snapshot.plotWidth<=0?<p className="p-4 text-xs text-slate-400" style={{height}}>Oczekiwanie na dane wykresu...</p>:<svg data-oscillator-plot="true" onMouseMove={e=>{const rect=e.currentTarget.getBoundingClientRect();const px=(e.clientX-rect.left)*width/Math.max(1,rect.width);onCrosshairTimeChange?.(projection?syncTimeAtX(snapshot,syncUnprojectX(projection,px)):null);}} onMouseLeave={()=>onCrosshairTimeChange?.(null)} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="block w-full" style={{height}} role="img" aria-label={`Wykres ${name}`}>
       <defs><clipPath id={`fx-osc-clip-${OSCILLATORS.indexOf(name)}`}><rect x={plotLeft} y="0" width={plotWidth} height={height}/></clipPath></defs>
       {[0.25,0.5,0.75].map(v=><line key={v} x1="0" x2={width} y1={height*v} y2={height*v} stroke="#25334a" strokeDasharray="3 5"/>)}
       {config.showLevels!==false&&levels.map((v,i)=>{
@@ -171,7 +243,11 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
       </g>
       {crosshairTime!=null&&(()=>{const idx=hoverIndex;if(idx<0)return null;const cx=x(idx);return cx>=plotLeft&&cx<plotRight?<line x1={cx} x2={cx} y1={0} y2={height} stroke="#94a3b8" strokeDasharray="4 3" strokeWidth="1" vectorEffect="non-scaling-stroke" pointerEvents="none"/>:null;})()}
     </svg>}
-    <div className="flex justify-center border-t border-sky-400/10 cursor-ns-resize touch-none select-none" role="separator" aria-label={`Wysokość ${name}`} onPointerDown={e=>{e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startY=String(e.clientY);e.currentTarget.dataset.startHeight=String(height);}} onPointerMove={e=>{if(!e.currentTarget.hasPointerCapture(e.pointerId))return;change(name,{panelHeight:Math.max(120,Math.min(400,Number(e.currentTarget.dataset.startHeight)+e.clientY-Number(e.currentTarget.dataset.startY)))});}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}}>━━━━</div>
+    <OscillatorResizeHandle name={name} height={height}
+      onResize={h=>setResizingHeights(prev=>({...prev,[name]:h}))}
+      onCommit={h=>{change(name,{manualPanelHeight:h});setResizingHeights(prev=>({...prev,[name]:undefined}));}}
+      onReset={()=>{change(name,{manualPanelHeight:undefined});setResizingHeights(prev=>({...prev,[name]:undefined}));}}
+    />
   </div>;
  })}
  </div>;
