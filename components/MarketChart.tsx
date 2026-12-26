@@ -116,6 +116,7 @@ type Props = {
   supertrendUpColor?: string;
   supertrendDownColor?: string;
   patternsEnabled?: boolean;
+  formationMode?: "V2" | "V3";
   fullscreenMode?: boolean;
   analysisZones?: AnalysisZone[];
   analysisLines?: AnalysisLine[];
@@ -728,6 +729,7 @@ function buildSupertrendLines(
 type CandlePattern = {
   time: UTCTimestamp;
   confirmedThrough: UTCTimestamp;
+  bosThrough?: UTCTimestamp; // V3 only: closed structural breakout before retest
   label: string;
   side: "BUY" | "SELL" | "NEUTRAL";
   price: number;
@@ -860,6 +862,176 @@ function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
   return out;
 }
 
+// FORMATIONS PRO V3 TEST (M1/M5). Keep V2 as the default until this is validated.
+// Fixed initial policy; all thresholds use already-closed real OHLC.
+const FORMATION_V3_BOS_BARS = 12;
+const FORMATION_V3_RETEST_BARS = 6;
+const FORMATION_V3_SLOPE_BARS = 10;
+const FORMATION_V3_SLOPE_ATR = 0.10;
+const FORMATION_V3_BOS_ATR = 0.10;
+const FORMATION_V3_RETEST_ATR = 0.25;
+const FORMATION_V3_ROOM_R = 1.5;
+const FORMATION_V3_ROOM_LOOKBACK = 150;
+const FORMATION_V3_RISK_BUFFER_ATR = 0.8;
+
+function aggregateFormationM5(candles: CandlestickData[]): CandlestickData[] {
+  const out: CandlestickData[] = [];
+  for (let i = 0; i + 4 < candles.length; i++) {
+    const t = Number(candles[i].time);
+    if (!Number.isFinite(t) || t % 300 !== 0) continue;
+    const run = candles.slice(i, i + 5);
+    if (!run.every((c, j) => Number(c.time) === t + j * 60)) continue;
+    out.push({
+      time: candles[i].time as UTCTimestamp,
+      open: Number(run[0].open), high: Math.max(...run.map(c => Number(c.high))),
+      low: Math.min(...run.map(c => Number(c.low))), close: Number(run[4].close),
+    });
+    i += 4;
+  }
+  return out;
+}
+
+function detectFormationProV3(candles: CandlestickData[], tf?: string): CandlePattern[] {
+  const seconds = tf === "M1" ? 60 : tf === "M5" ? 300 : 0;
+  if (!seconds || candles.length < FORMATION_EMA_PERIOD + FORMATION_V3_SLOPE_BARS) return [];
+  const close = (i: number) => Number(candles[i].close);
+  const high = (i: number) => Number(candles[i].high);
+  const low = (i: number) => Number(candles[i].low);
+  const time = (i: number) => Number(candles[i].time);
+  const ema = calcEMA(candles.map(c => Number(c.close)), FORMATION_EMA_PERIOD);
+  const { atr } = formationTrendMetrics(candles);
+  const m5 = seconds === 60 ? aggregateFormationM5(candles) : candles;
+  const m5Ema = seconds === 60 ? calcEMA(m5.map(c => Number(c.close)), FORMATION_EMA_PERIOD) : ema;
+  const m5Atr = seconds === 60 ? formationTrendMetrics(m5).atr : atr;
+  const slopeOk = (values: number[], volatility: number[], j: number, sign: number) =>
+    j >= FORMATION_EMA_PERIOD - 1 + FORMATION_V3_SLOPE_BARS &&
+    Number.isFinite(volatility[j]) && volatility[j] > 0 &&
+    sign * (values[j] - values[j - FORMATION_V3_SLOPE_BARS]) >= volatility[j] * FORMATION_V3_SLOPE_ATR;
+  const trendOk = (j: number, sign: number) => {
+    if (!(sign * (close(j) - ema[j]) > 0) || !slopeOk(ema, atr, j, sign)) return false;
+    const closedAt = time(j) + seconds;
+    const latestM5 = Math.floor(closedAt / 300) * 300 - 300;
+    // A forming M5 candle (or stale M5 context after a data gap) cannot pass.
+    let lo = 0, hi = m5.length;
+    while (lo < hi) {
+      const m = (lo + hi) >>> 1;
+      if (Number(m5[m].time) < latestM5) lo = m + 1;
+      else hi = m;
+    }
+    return Number(m5[lo]?.time) === latestM5 &&
+      sign * (Number(m5[lo].close) - m5Ema[lo]) > 0 && slopeOk(m5Ema, m5Atr, lo, sign);
+  };
+  const highs: number[] = [], lows: number[] = [];
+  for (let i = FORMATION_SWING; i + FORMATION_SWING < candles.length; i++) {
+    let h = true, l = true;
+    for (let j = i - FORMATION_SWING; j <= i + FORMATION_SWING; j++) {
+      if (j === i) continue;
+      if (!(high(i) > high(j))) h = false;
+      if (!(low(i) < low(j))) l = false;
+    }
+    if (h) highs.push(i);
+    if (l) lows.push(i);
+  }
+  // Opposing levels must already be confirmed (three closed bars to the right).
+  // No future resistance/support can be used to approve or reject an entry.
+  const roomOk = (j: number, sign: number, price: number, levels: number[]) => {
+    const risk = sign * (close(j) - price) + FORMATION_V3_RISK_BUFFER_ATR * atr[j];
+    if (!(risk > 0) || !Number.isFinite(risk)) return false;
+    const from = Math.max(0, j - FORMATION_V3_ROOM_LOOKBACK);
+    let lo = 0, hi = levels.length;
+    while (lo < hi) {
+      const m = (lo + hi) >>> 1;
+      if (levels[m] < from) lo = m + 1;
+      else hi = m;
+    }
+    for (let k = lo; k < levels.length && levels[k] + FORMATION_SWING <= j; k++) {
+      const level = sign === 1 ? high(levels[k]) : low(levels[k]);
+      const distance = sign * (level - close(j));
+      if (distance > 0 && distance < risk * FORMATION_V3_ROOM_R) return false;
+    }
+    return true;
+  };
+  const candidates: Array<{ signal: CandlePattern; confirmation: number; impulse: number }> = [];
+  const scan = (side: "BUY" | "SELL", pivots: number[], impulses: number[]) => {
+    const sign = side === "BUY" ? 1 : -1;
+    const pivotPrice = side === "BUY" ? low : high;
+    const impulsePrice = side === "BUY" ? high : low;
+    let pos = -1;
+    for (let k = 1; k < pivots.length; k++) {
+      const pivot = pivots[k], previousPivot = pivots[k - 1];
+      while (pos + 1 < impulses.length && impulses[pos + 1] < pivot) pos++;
+      if (pos < 1 || pivot < FORMATION_EMA_PERIOD - 1) continue;
+      const impulse = impulses[pos], previousImpulse = impulses[pos - 1];
+      if (impulse <= previousPivot) continue;
+      const a = atr[pivot], price = pivotPrice(pivot), boundary = impulsePrice(impulse);
+      if (!(a > 0) || !Number.isFinite(a) || !Number.isFinite(ema[pivot])) continue;
+      if (sign * (boundary - impulsePrice(previousImpulse)) < a * FORMATION_MIN_SWING_ATR ||
+          sign * (price - pivotPrice(previousPivot)) < a * FORMATION_MIN_SWING_ATR ||
+          sign * (boundary - price) < a * FORMATION_MIN_PULLBACK_ATR ||
+          !(sign * (price - ema[pivot]) > 0)) continue;
+      let bos = -1;
+      const limit = Math.min(pivot + FORMATION_V3_BOS_BARS, candles.length - 1);
+      for (let j = pivot + 1; j <= limit; j++) {
+        if (time(j) - time(j - 1) !== seconds ||
+            !(sign * (pivotPrice(j) - price) >= 0) ||
+            !(sign * (close(j) - ema[j]) > 0)) break;
+        // First actual break of the preceding HH/LL, not a local micro break.
+        if (j < pivot + FORMATION_SWING || !(atr[j] > 0) ||
+            !(sign * (close(j) - boundary) >= atr[j] * FORMATION_V3_BOS_ATR)) continue;
+        if (trendOk(j, sign)) bos = j;
+        break; // an initially unqualified BOS is not resurrected later
+      }
+      if (bos < 0) continue;
+      const tolerance = atr[bos] * FORMATION_V3_RETEST_ATR;
+      const retestLimit = Math.min(bos + FORMATION_V3_RETEST_BARS, candles.length - 1);
+      for (let j = bos + 1; j <= retestLimit; j++) {
+        const d = sign * (pivotPrice(j) - boundary);
+        if (time(j) - time(j - 1) !== seconds ||
+            !(sign * (pivotPrice(j) - price) >= 0) ||
+            !(sign * (close(j) - ema[j]) > 0) ||
+            !(sign * (close(j) - boundary) > 0) || d < -tolerance) break;
+        // A later candle must touch the frozen BOS band and reject it.
+        if (d > tolerance || !(sign * (close(j) - Number(candles[j].open)) > 0) ||
+            !(sign * (close(j) - boundary) >= atr[bos] * FORMATION_V3_BOS_ATR)) continue;
+        if (trendOk(j, sign) && roomOk(j, sign, price, impulses)) {
+          candidates.push({
+            signal: {
+              time: candles[pivot].time as UTCTimestamp,
+              bosThrough: candles[bos].time as UTCTimestamp,
+              confirmedThrough: candles[j].time as UTCTimestamp,
+              label: side, side, price,
+              structureBoundary: boundary, confirmationLevel: boundary,
+            },
+            confirmation: j, impulse,
+          });
+        }
+        break; // first completed valid-looking retest is accepted or rejected once
+      }
+    }
+  };
+  scan("BUY", lows, highs);
+  scan("SELL", highs, lows);
+  candidates.sort((a, b) => a.confirmation - b.confirmation || Number(a.signal.time) - Number(b.signal.time));
+  let lastConfirmation = -Infinity;
+  const usedImpulses = new Set<string>();
+  const out: CandlePattern[] = [];
+  for (let i = 0; i < candidates.length;) {
+    let end = i + 1;
+    while (end < candidates.length && candidates[end].confirmation === candidates[i].confirmation) end++;
+    const candidate = candidates[i], group = candidates.slice(i, end);
+    const key = `${candidate.signal.side}|${candidate.impulse}`;
+    if (group.every(c => c.signal.side === candidate.signal.side) &&
+        candidate.confirmation - lastConfirmation >= FORMATION_COOLDOWN_BARS &&
+        !usedImpulses.has(key)) {
+      out.push(candidate.signal);
+      usedImpulses.add(key);
+      lastConfirmation = candidate.confirmation;
+    }
+    i = end;
+  }
+  return out;
+}
+
 /* =========================
    ONE FORMATION PRESENTATION FOR ALL THREE CHART TYPES
    Exact confirmation bar for Candles/HA; source-time projection for Renko.
@@ -930,6 +1102,75 @@ function renkoPmoConfirms(metrics: ReturnType<typeof renkoFormationPmo>, index: 
   return sign * (pmo[index] - signal[index]) > 0 && sign * (pmo[index] - pmo[index - 1]) > 0;
 }
 
+// V3 has already broken HH/LL. The V2 Renko-specific "stay before HH/LL"
+// guard is intentionally not used for V3. Project only the same confirmed event.
+function projectFormationV3Renko(
+  candles: CandlestickData[], signals: CandlePattern[], tf: string | undefined,
+  raw: CandlestickData[], sourceTf: string | undefined, usePmoFilter: boolean
+): FormationPlacement[] {
+  const seconds = FORMATION_TF_SECONDS[(tf ?? "").toUpperCase()];
+  const sourceSeconds = FORMATION_TF_SECONDS[(sourceTf ?? "").toUpperCase()];
+  if (!seconds || !sourceSeconds || !raw.length) return [];
+  const now = Date.now() / 1000;
+  const sourceTime = (b: FormationDisplayBar) => Number(b.renkoSourceTime ?? b.time);
+  const completed = (candles as FormationDisplayBar[]).filter(b =>
+    !b.renkoForming && Number.isFinite(sourceTime(b)) && sourceTime(b) + sourceSeconds <= now);
+  const pmo = usePmoFilter ? renkoFormationPmo(completed) : null;
+  const ema = calcEMA(raw.map(c => Number(c.close)), FORMATION_EMA_PERIOD);
+  const out: FormationPlacement[] = [];
+  const used = new Set<number>();
+  const rawIndexAt = (t: number) => {
+    let lo = 0, hi = raw.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (Number(raw[mid].time) <= t) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo - 1;
+  };
+  for (const signal of signals) {
+    if (signal.bosThrough === undefined || (signal.side !== "BUY" && signal.side !== "SELL")) continue;
+    const sign = signal.side === "BUY" ? 1 : -1;
+    const end = Number(signal.confirmedThrough) + seconds;
+    if (!Number.isFinite(end) || end > now) continue;
+    const c = rawIndexAt(end - seconds);
+    if (Number(raw[c]?.time) !== Number(signal.confirmedThrough)) continue;
+    let lo = 0, hi = completed.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (sourceTime(completed[mid]) + sourceSeconds < end) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < completed.length; i++) {
+      const bar = completed[i], closedAt = sourceTime(bar) + sourceSeconds;
+      if (closedAt > end + 2 * seconds) break;
+      if (i + 1 < completed.length && sourceTime(completed[i + 1]) === sourceTime(bar)) continue;
+      const j = rawIndexAt(closedAt - seconds);
+      if (j < c) continue;
+      let valid = true;
+      for (let k = c + 1; k <= j; k++) {
+        const extreme = sign === 1 ? Number(raw[k].low) : Number(raw[k].high);
+        if (Number(raw[k].time) - Number(raw[k - 1].time) !== seconds ||
+            !(sign * (extreme - signal.price) >= 0) ||
+            !(sign * (Number(raw[k].close) - signal.confirmationLevel) > 0) ||
+            !(sign * (Number(raw[k].close) - ema[k]) > 0)) {
+          valid = false; break;
+        }
+      }
+      if (!valid) break;
+      if (Math.sign(bar.close - bar.open) !== sign ||
+          !(sign * (Number(bar.close) - signal.confirmationLevel) > 0) ||
+          !(sign * (Number(bar.close) - ema[j]) > 0)) continue;
+      if (!used.has(i) && (!pmo || renkoPmoConfirms(pmo, i, signal.side))) {
+        out.push({ signal, bar });
+        used.add(i);
+      }
+      break;
+    }
+  }
+  return out.slice(-40);
+}
+
 function projectFormationSignals(
   candles: CandlestickData[],
   signals: CandlePattern[],
@@ -955,6 +1196,10 @@ function projectFormationSignals(
       if (bar && Number(bar.time) === target) out.push({ signal, bar });
     }
     return out;
+  }
+
+  if (signals.some(signal => signal.bosThrough !== undefined)) {
+    return projectFormationV3Renko(candles, signals, tf, raw, sourceTf, usePmoFilter);
   }
 
   // Keep the existing selective Renko projection. PRO V2 adds closed-OHLC
@@ -1258,6 +1503,7 @@ supertrendDownBackground = true,
 supertrendUpColor = "#22c55e",
 supertrendDownColor = "#ef4444",
 patternsEnabled = false,
+formationMode = "V2",
 fullscreenMode = false,
 onVisibleLogicalRangeChange,
 onChartPlotWidthChange,
@@ -1410,16 +1656,17 @@ externalCrosshairTime,
 
   const getFormationSignals = React.useCallback((raw: CandlestickData[]) => {
     const closed = closedFormationCandles(raw, tf);
-    const key = `${symbol}|${tf ?? ""}`;
+    const mode = formationMode === "V3" && (tf === "M1" || tf === "M5") ? "V3" : "V2";
+    const key = `${symbol}|${tf ?? ""}|${mode}`;
     const cache = formationCacheRef.current;
     // Live updates replace the forming bar; reuse the closed-candle result.
     // Identity comparison also invalidates the cache after a history correction.
     if (cache && cache.key === key && cache.candles.length === closed.length &&
         cache.candles.every((c, i) => c === closed[i])) return cache.signals;
-    const signals = detectCandlePatterns(closed);
+    const signals = mode === "V3" ? detectFormationProV3(closed, tf) : detectCandlePatterns(closed);
     formationCacheRef.current = { candles: closed, signals, key };
     return signals;
-  }, [symbol, tf]);
+  }, [symbol, tf, formationMode]);
 
 
   // Read the actual rendered series (including live updates), not the raw OHLC

@@ -2773,6 +2773,9 @@ export default function MarketScannerPage() {
   const [renkoLoading, setRenkoLoading] = React.useState(false);
   const [supertrendEnabled, setSupertrendEnabled] = React.useState(false);
   const [patternsEnabled, setPatternsEnabled] = React.useState(false);
+  // Experimental only. Always start with the previous, separately verified V2.
+  const [formationMode, setFormationMode] = React.useState<"V2" | "V3">("V2");
+  const formationV3Available = tf === "M1" || tf === "M5";
   const [oscillatorMenuOpen, setOscillatorMenuOpen] = React.useState(false);
   const [oscillatorMenuPosition, setOscillatorMenuPosition] = React.useState({ top: 90, left: 24 });
   const [oscillatorTab, setOscillatorTab] = React.useState<"all" | "active" | "favorites">("all");
@@ -5468,6 +5471,19 @@ if (closedNow.length) {
                     >
                       <Shapes className="h-3.5 w-3.5" strokeWidth={2.2} /> FORMACJE
                     </button>
+                    {patternsEnabled && formationV3Available ? (
+                      <button
+                        type="button"
+                        aria-pressed={formationMode === "V3"}
+                        title={formationMode === "V3" ? "V3 TEST: BOS + retest. Kliknij, aby wrócić do V2." : "Włącz test Formacje PRO V3: BOS + retest"}
+                        onClick={() => setFormationMode(v => v === "V3" ? "V2" : "V3")}
+                        className={cn("shrink-0 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold sm:text-sm",
+                          formationMode === "V3" ? FX_GLOW_ON : FX_GLOW_OFF)}
+                      >
+                        {formationMode === "V3" ? "V3 TEST" : "V2"}
+                      </button>
+                    ) : null}
+
 
                     <div className="relative shrink-0">
                       <button type="button" aria-expanded={oscillatorMenuOpen} onClick={(e) => {
@@ -5750,6 +5766,7 @@ if (closedNow.length) {
                   supertrendUpColor={supertrendSettings.upColor}
                   supertrendDownColor={supertrendSettings.downColor}
                   patternsEnabled={patternsEnabled}
+                  formationMode={formationV3Available ? formationMode : "V2"}
                   onOscillatorSnapshot={activeOscillators.length ? setOscillatorSnapshot : undefined}
                   onCrosshairTimeChange={onMainOscillatorCrosshair}
                   externalCrosshairTime={oscillatorExternalTime}
