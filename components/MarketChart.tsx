@@ -732,6 +732,7 @@ type CandlePattern = {
   side: "BUY" | "SELL" | "NEUTRAL";
   price: number;
   structureBoundary: number; // preceding HH (BUY) or LL (SELL)
+  confirmationLevel: number; // frozen local corrective breakout level
 };
 
 const FORMATION_EMA_PERIOD = 200;
@@ -752,98 +753,116 @@ function closedFormationCandles(source: CandlestickData[], tf?: string): Candles
   return source;
 }
 
+// FORMATIONS PRO V2. All modes share these raw, closed-OHLC decisions.
+const FORMATION_SWING = 3;
+const FORMATION_MAX_CONFIRM_BARS = 8; // pivot + 3 right bars, up to 5 more
+const FORMATION_MIN_SWING_ATR = 0.25;
+const FORMATION_MIN_PULLBACK_ATR = 1;
+const FORMATION_COOLDOWN_BARS = 5;
+
 function detectCandlePatterns(candles: CandlestickData[]): CandlePattern[] {
   const out: CandlePattern[] = [];
-  if (candles.length < FORMATION_EMA_PERIOD) return out;
-
-  // Formation detection always uses closed raw OHLC. The displayed marker
-  // belongs to the confirmed pivot candle, not a later breakout candle.
-  const ema200 = calcEMA(candles.map((c) => toNum(c.close)), FORMATION_EMA_PERIOD);
-  const passesEmaFilter = (i: number, side: "BUY" | "SELL") => {
-    if (i < FORMATION_EMA_PERIOD - 1 || !Number.isFinite(ema200[i])) return false;
-    // The entire pivot candle must be on the correct side of the raw EMA 200.
-    const pivot = side === "BUY" ? Number(candles[i].low) : Number(candles[i].high);
-    return Number.isFinite(pivot) && (side === "BUY" ? pivot > ema200[i] : pivot < ema200[i]);
-  };
-
-  const SWING = 3;
-  const high = (i: number) => toNum(candles[i].high);
-  const low = (i: number) => toNum(candles[i].low);
-
-  const isSwingHigh = (idx: number) => {
-    if (idx < SWING || idx >= candles.length - SWING) return false;
-    const h = high(idx);
-    for (let j = idx - SWING; j <= idx + SWING; j++) {
-      if (j !== idx && high(j) >= h) return false;
-    }
-    return true;
-  };
-
-  const isSwingLow = (idx: number) => {
-    if (idx < SWING || idx >= candles.length - SWING) return false;
-    const l = low(idx);
-    for (let j = idx - SWING; j <= idx + SWING; j++) {
-      if (j !== idx && low(j) <= l) return false;
-    }
-    return true;
-  };
-
+  if (candles.length < FORMATION_EMA_PERIOD + FORMATION_SWING) return out;
+  const ema200 = calcEMA(candles.map(c => toNum(c.close)), FORMATION_EMA_PERIOD);
+  const { atr } = formationTrendMetrics(candles);
+  const high = (i: number) => Number(candles[i].high);
+  const low = (i: number) => Number(candles[i].low);
+  const close = (i: number) => Number(candles[i].close);
   const highs: number[] = [];
   const lows: number[] = [];
-  for (let i = SWING; i < candles.length - SWING; i++) {
-    if (isSwingHigh(i)) highs.push(i);
-    if (isSwingLow(i)) lows.push(i);
+  for (let i = FORMATION_SWING; i + FORMATION_SWING < candles.length; i++) {
+    let isHigh = true, isLow = true;
+    for (let j = i - FORMATION_SWING; j <= i + FORMATION_SWING; j++) {
+      if (j === i) continue;
+      if (!(high(i) > high(j))) isHigh = false;
+      if (!(low(i) < low(j))) isLow = false;
+    }
+    if (isHigh) highs.push(i);
+    if (isLow) lows.push(i);
   }
+  const candidates: Array<{ signal: CandlePattern; confirmation: number; impulse: number }> = [];
 
-  const pushPivot = (idx: number, side: "BUY" | "SELL", structureBoundary: number) => {
-    out.push({
-      time: candles[idx].time as UTCTimestamp,
-      confirmedThrough: candles[idx + SWING].time as UTCTimestamp,
-      label: side,
-      side,
-      price: side === "BUY" ? low(idx) : high(idx),
-      structureBoundary,
-    });
+  const scan = (side: "BUY" | "SELL", pivots: number[], impulses: number[]) => {
+    const sign = side === "BUY" ? 1 : -1;
+    const pivotPrice = side === "BUY" ? low : high;
+    const impulsePrice = side === "BUY" ? high : low;
+    let pos = -1;
+    for (let k = 1; k < pivots.length; k++) {
+      const pivot = pivots[k], previousPivot = pivots[k - 1];
+      while (pos + 1 < impulses.length && impulses[pos + 1] < pivot) pos++;
+      if (pos < 1 || pivot < FORMATION_EMA_PERIOD - 1) continue;
+      const impulse = impulses[pos], previousImpulse = impulses[pos - 1];
+      if (impulse <= previousPivot) continue;
+
+      // HH/HL or LL/LH, with a small volatility-scaled separation to
+      // avoid labeling almost equal extrema inside a narrow range.
+      const a = atr[pivot], price = pivotPrice(pivot), boundary = impulsePrice(impulse);
+      if (!(a > 0) || !Number.isFinite(a) || !Number.isFinite(ema200[pivot])) continue;
+      if (sign * (boundary - impulsePrice(previousImpulse)) < a * FORMATION_MIN_SWING_ATR ||
+          sign * (price - pivotPrice(previousPivot)) < a * FORMATION_MIN_SWING_ATR ||
+          sign * (boundary - price) < a * FORMATION_MIN_PULLBACK_ATR ||
+          !(sign * (price - ema200[pivot]) > 0)) continue;
+
+      // Break of the LOCAL corrective leg, not necessarily of the old HH/LL.
+      // Freeze the level using the pivot and at most two preceding correction
+      // candles, never an impulse candle or a future candle.
+      let trigger = impulsePrice(pivot);
+      for (let j = Math.max(impulse + 1, pivot - 2); j < pivot; j++) {
+        const value = impulsePrice(j);
+        if (sign * (value - trigger) > 0) trigger = value;
+      }
+      const last = Math.min(pivot + FORMATION_MAX_CONFIRM_BARS, candles.length - 1);
+      for (let j = pivot + 1; j <= last; j++) {
+        // Cancel if the pivot fails, or the real closing price loses EMA200.
+        // Never allow a later recovery to resurrect this invalid setup.
+        if (!(sign * (pivotPrice(j) - price) >= 0) ||
+            !(sign * (close(j) - ema200[j]) > 0)) break;
+        // A wick is not confirmation. The first closed price beyond the
+        // frozen trigger after all three right bars is the actual signal.
+        if (j < pivot + FORMATION_SWING || !(sign * (close(j) - trigger) > 0)) continue;
+        candidates.push({
+          signal: {
+            time: candles[pivot].time as UTCTimestamp,
+            confirmedThrough: candles[j].time as UTCTimestamp,
+            label: side, side, price, structureBoundary: boundary,
+            confirmationLevel: trigger,
+          },
+          confirmation: j, impulse,
+        });
+        break;
+      }
+    }
   };
+  scan("BUY", lows, highs);
+  scan("SELL", highs, lows);
 
-  // BUY: previous swing low -> HH -> HL.
-  // HH must exceed the preceding swing high; HL must exceed the preceding
-  // swing low. The latest high before HL must belong to this same swing.
-  // Only show the label after the three closed bars to the right of HL exist.
-  // No breakout, candle-color or body-size requirement.
-  let highPos = -1;
-  for (let l = 1; l < lows.length; l++) {
-    const hlIdx = lows[l];
-    const prevLowIdx = lows[l - 1];
-    while (highPos + 1 < highs.length && highs[highPos + 1] < hlIdx) highPos++;
-    if (highPos < 1) continue;
-    const hhIdx = highs[highPos];
-    const previousHighIdx = highs[highPos - 1];
-    if (hhIdx <= prevLowIdx || !(high(hhIdx) > high(previousHighIdx))) continue;
-    if (!(low(hlIdx) > low(prevLowIdx))) continue;
-    if (passesEmaFilter(hlIdx, "BUY")) pushPivot(hlIdx, "BUY", high(hhIdx));
+  // Deterministic chronological acceptance. One label per impulse and a
+  // five-bar cooldown. Conflicting simultaneous confirmations are ignored.
+  candidates.sort((a, b) => a.confirmation - b.confirmation ||
+    Number(a.signal.time) - Number(b.signal.time));
+  let lastConfirmation = -Infinity;
+  const usedImpulses = new Set<string>();
+  for (let i = 0; i < candidates.length;) {
+    let end = i + 1;
+    while (end < candidates.length && candidates[end].confirmation === candidates[i].confirmation) end++;
+    const candidate = candidates[i];
+    const group = candidates.slice(i, end);
+    const key = `${candidate.signal.side}|${candidate.impulse}`;
+    if (group.every(c => c.signal.side === candidate.signal.side) &&
+        candidate.confirmation - lastConfirmation >= FORMATION_COOLDOWN_BARS &&
+        !usedImpulses.has(key)) {
+      out.push(candidate.signal);
+      usedImpulses.add(key);
+      lastConfirmation = candidate.confirmation;
+    }
+    i = end;
   }
-
-  // SELL: previous swing high -> LL -> LH, symmetrical confirmation.
-  let lowPos = -1;
-  for (let h = 1; h < highs.length; h++) {
-    const lhIdx = highs[h];
-    const prevHighIdx = highs[h - 1];
-    while (lowPos + 1 < lows.length && lows[lowPos + 1] < lhIdx) lowPos++;
-    if (lowPos < 1) continue;
-    const llIdx = lows[lowPos];
-    const previousLowIdx = lows[lowPos - 1];
-    if (llIdx <= prevHighIdx || !(low(llIdx) < low(previousLowIdx))) continue;
-    if (!(high(lhIdx) < high(prevHighIdx))) continue;
-    if (passesEmaFilter(lhIdx, "SELL")) pushPivot(lhIdx, "SELL", low(llIdx));
-  }
-
-  return out.sort((a, b) => Number(a.time) - Number(b.time));
+  return out;
 }
 
 /* =========================
    ONE FORMATION PRESENTATION FOR ALL THREE CHART TYPES
-   Exact OHLC identity for Candles/HA; source-time projection for Renko.
+   Exact confirmation bar for Candles/HA; source-time projection for Renko.
 ========================= */
 type FormationPlacement = { signal: CandlePattern; bar: CandlestickData };
 
@@ -924,7 +943,7 @@ function projectFormationSignals(
   const out: FormationPlacement[] = [];
   if (!renko) {
     for (const signal of signals.slice(-40)) {
-      const target = Number(signal.time);
+      const target = Number(signal.confirmedThrough);
       let lo = 0;
       let hi = candles.length;
       while (lo < hi) {
@@ -938,8 +957,9 @@ function projectFormationSignals(
     return out;
   }
 
-  // SELECTIVE RENKO: the canonical OHLC pattern is still the only
-  // signal identity. Extra filters suppress weak, late and duplicate labels.
+  // Keep the existing selective Renko projection. PRO V2 adds closed-OHLC
+  // breakout confirmation upstream for every chart. Do not remove the
+  // previously approved Renko-only trend/brick/optional PMO guards.
   const seconds = FORMATION_TF_SECONDS[(tf ?? "").toUpperCase()];
   const sourceSeconds = FORMATION_TF_SECONDS[(sourceTf ?? "").toUpperCase()];
   const slopeLookback = 10;
@@ -1025,6 +1045,18 @@ function projectFormationSignals(
           sourceTime(completed[start]) >= sourceTime(bar)) continue;
       const j = closedRawIndexAt(closedAt);
       if (j < c || !aligned(j, sign, true)) continue;
+      // PRO V2: do not display a delayed Renko event after the confirmed
+      // OHLC setup has already failed or crossed the raw EMA200.
+      let setupStillValid = true;
+      for (let k = c + 1; k <= j; k++) {
+        const extreme = sign === 1 ? Number(raw[k].low) : Number(raw[k].high);
+        if (!(sign * (extreme - signal.price) >= 0) ||
+            !(sign * (closes[k] - ema[k]) > 0)) {
+          setupStillValid = false;
+          break;
+        }
+      }
+      if (!setupStillValid) break;
       const box = Math.abs(bar.close - bar.open);
       if (!(box > 0)) continue;
       // No entry-chasing: leave space before the preceding HH/LL. The
@@ -1097,6 +1129,7 @@ function projectCanonicalEma200(
 function formationPlacementsChanged(previous: FormationPlacement[], next: FormationPlacement[]) {
   return previous.length !== next.length || next.some((p, i) =>
     Number(p.signal.time) !== Number(previous[i].signal.time) ||
+    Number(p.signal.confirmedThrough) !== Number(previous[i].signal.confirmedThrough) ||
     p.signal.side !== previous[i].signal.side ||
     Number(p.bar.time) !== Number(previous[i].bar.time) ||
     p.bar.high !== previous[i].bar.high || p.bar.low !== previous[i].bar.low
@@ -1701,7 +1734,7 @@ externalCrosshairTime,
           y,
           label: p.label,
           side: p.side,
-          signalTime: Number(p.time),
+          signalTime: Number(p.confirmedThrough),
         }];
       });
     } catch {
