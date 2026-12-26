@@ -52,69 +52,129 @@ export function calculate(name:OscillatorName,c:Candle[],settings:OscillatorSett
  const ta=smooth(tr),p=smooth(pd).map((v,i)=>100*divide(v,ta[i])),m=smooth(md).map((v,i)=>100*divide(v,ta[i]));
  const dx=p.map((v,i)=>100*divide(Math.abs(v-m[i]),v+m[i]));return {lines:[smooth(dx),p,m],colors:["#fbbf24","#34d399","#f87171"],levels:[22]};
 }
-// The viewport fit is a default only. Explicit resizing is independent of it.
+// Automatic height only sets the initial size. Manual resizing owns the plot
+// height until reset, regardless of the viewport, chart type or live updates.
 const OSC_MIN_HEIGHT = 64;
-const OSC_MAX_HEIGHT = 600;
+const OSC_MAX_HEIGHT = 900;
+// Header, resize grip, border and spacing used by the initial viewport fit.
+export const OSCILLATOR_PANEL_CHROME_HEIGHT = 66;
 const clampOscHeight = (height:number) => Math.round(Math.max(OSC_MIN_HEIGHT, Math.min(OSC_MAX_HEIGHT, Number.isFinite(height) ? height : 200)));
 
-function OscillatorResizeHandle({name,height,onResize,onCommit,onReset}:{
-  name:OscillatorName; height:number; onResize:(h:number)=>void; onCommit:(h:number)=>void; onReset:()=>void;
+type ResizeDrag = {
+  id:number; y:number; height:number; startHeight:number; direction:number;
+  startedAt:number; frameTime:number; frame:number; cleanup:()=>void;
+};
+function resizeEdgeGrowth(d: Pick<ResizeDrag,"y"|"height"|"direction"|"startedAt"|"frameTime">, now:number, bottom:number) {
+  // A brief hold at the bottom also grows the plot when the pointer has
+  // literally no room left to move down. Moving up immediately stops growth.
+  if(d.height>=OSC_MAX_HEIGHT || d.y<bottom-44 || d.direction<0) return 0;
+  if(d.direction===0 && now-d.startedAt<320) return 0;
+  const elapsed=Math.max(0,Math.min(50,now-d.frameTime));
+  return Math.max(1,Math.round(elapsed*0.24));
+}
+
+function OscillatorResizeHandle({name,height,onResize,onCommit,onReset,onDiscard}:{
+  name:OscillatorName; height:number; onResize:(h:number)=>void; onCommit:(h:number)=>void; onReset:()=>void; onDiscard:()=>void;
 }) {
   const grip=React.useRef<HTMLDivElement>(null);
-  const drag=React.useRef<{id:number;y:number;height:number;grow:boolean;frame:number}|null>(null);
-  const callbacks=React.useRef({onResize,onCommit});
-  callbacks.current={onResize,onCommit};
+  const drag=React.useRef<ResizeDrag|null>(null);
+  const callbacks=React.useRef({onResize,onCommit,onDiscard});
+  callbacks.current={onResize,onCommit,onDiscard};
   const adjust=(h:number)=>{
     const d=drag.current;
     if(!d)return;
     const next=clampOscHeight(h);
     if(next!==d.height){d.height=next;callbacks.current.onResize(next);}
   };
-  const finish=()=>{
+  const finish=(commit=true)=>{
     const d=drag.current;
     if(!d)return;
     drag.current=null;
     cancelAnimationFrame(d.frame);
-    callbacks.current.onCommit(d.height);
-  };
-  React.useEffect(()=>()=>{const d=drag.current;if(d)cancelAnimationFrame(d.frame);},[]);
-  const edgeScroll=()=>{
-    const d=drag.current;
-    if(!d)return;
-    // At the bottom of the screen keep extending while the pointer is held
-    // at the edge after a downward drag. Reveal the new handle in fullscreen
-    // or in the regular document without changing the price-chart height.
-    if(d.grow && d.y>=window.innerHeight-24 && d.height<OSC_MAX_HEIGHT){
-      adjust(d.height+4);
-      grip.current?.scrollIntoView({block:"nearest",inline:"nearest"});
+    d.cleanup();
+    const el=grip.current;
+    if(el?.hasPointerCapture?.(d.id)){
+      try{el.releasePointerCapture?.(d.id);}catch{}
     }
-    d.frame=requestAnimationFrame(edgeScroll);
+    if(commit && d.height!==d.startHeight)callbacks.current.onCommit(d.height);
+    else if(commit)callbacks.current.onDiscard();
   };
-  return <div ref={grip} className="flex h-5 items-center justify-center border-t border-sky-400/20 bg-sky-400/[0.025] hover:bg-sky-400/15 focus-visible:bg-sky-400/15 cursor-ns-resize touch-none select-none"
+  React.useEffect(()=>()=>finish(false),[]);
+  // Wait for React to commit the new plot height, then reveal only its
+  // bottom edge. No chart resize, chart pan, wheel or synthetic zoom.
+  React.useLayoutEffect(()=>{
+    const d=drag.current,el=grip.current;
+    if(!d||!el||height!==d.height)return;
+    const rect=el.getBoundingClientRect();
+    const bottom=Math.min(window.innerHeight,window.visualViewport?.height??window.innerHeight);
+    if(rect.bottom>bottom-6 || rect.top<0) {
+      el.scrollIntoView({block:"nearest",inline:"nearest",behavior:"auto"});
+    }
+  },[height]);
+  const start=(e:React.PointerEvent<HTMLDivElement>)=>{
+    if(e.button!==0 || !e.isPrimary || drag.current)return;
+    e.preventDefault();e.stopPropagation();
+    const el=e.currentTarget;
+    const startTime=performance.now(),id=e.pointerId;
+    const move=(event:PointerEvent)=>{
+      const d=drag.current;
+      if(!d||event.pointerId!==d.id)return;
+      if(event.pointerType==="mouse" && event.buttons===0){finish();return;}
+      if(event.cancelable)event.preventDefault();
+      event.stopPropagation();
+      const delta=event.clientY-d.y;
+      if(delta!==0){
+        d.direction=Math.sign(delta);
+        d.y=event.clientY;
+        adjust(d.height+delta);
+      }
+    };
+    const end=(event:PointerEvent)=>{
+      if(event.pointerId!==id || drag.current?.id!==id)return;
+      event.stopPropagation();
+      finish();
+    };
+    const blur=()=>finish();
+    const cleanup=()=>{
+      window.removeEventListener("pointermove",move,true);
+      window.removeEventListener("pointerup",end,true);
+      window.removeEventListener("pointercancel",end,true);
+      window.removeEventListener("blur",blur);
+    };
+    drag.current={id,y:e.clientY,height,startHeight:height,direction:0,startedAt:startTime,frameTime:startTime,frame:0,cleanup};
+    // A window capture listener keeps the drag alive over other panels,
+    // even if pointer capture is unavailable or the grip moves on screen.
+    window.addEventListener("pointermove",move,{capture:true,passive:false});
+    window.addEventListener("pointerup",end,true);
+    window.addEventListener("pointercancel",end,true);
+    window.addEventListener("blur",blur);
+    try{el.setPointerCapture(id);}catch{}
+    const tick=(now:number)=>{
+      const d=drag.current;
+      if(!d)return;
+      const bottom=Math.min(window.innerHeight,window.visualViewport?.height??window.innerHeight);
+      const growth=resizeEdgeGrowth(d,now,bottom);
+      d.frameTime=now;
+      if(growth>0){
+        d.direction=1;
+        adjust(d.height+growth);
+      }
+      d.frame=requestAnimationFrame(tick);
+    };
+    drag.current.frame=requestAnimationFrame(tick);
+  };
+  return <div ref={grip} data-oscillator-resize-handle="true" className="relative flex h-7 shrink-0 items-center justify-center border-t border-sky-400/30 bg-sky-400/[0.05] hover:bg-sky-400/20 focus-visible:bg-sky-400/20 cursor-ns-resize touch-none select-none"
     role="separator" aria-orientation="horizontal" tabIndex={0} aria-label={`Wysokość ${name}`}
     aria-valuemin={OSC_MIN_HEIGHT} aria-valuemax={OSC_MAX_HEIGHT} aria-valuenow={height}
-    title="Przeciągnij w dół lub w górę • dwuklik: dopasuj automatycznie"
-    onPointerDown={e=>{
-      if(e.button!==0 || drag.current)return;
-      e.preventDefault();e.stopPropagation();
-      e.currentTarget.setPointerCapture(e.pointerId);
-      drag.current={id:e.pointerId,y:e.clientY,height,grow:false,frame:0};
-      drag.current.frame=requestAnimationFrame(edgeScroll);
-    }}
-    onPointerMove={e=>{
-      const d=drag.current;if(!d||d.id!==e.pointerId)return;
-      e.preventDefault();e.stopPropagation();
-      const delta=e.clientY-d.y;
-      if(delta!==0){d.grow=delta>0;d.y=e.clientY;adjust(d.height+delta);}
-    }}
-    onPointerUp={e=>{if(drag.current?.id!==e.pointerId)return;finish();if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}}
-    onPointerCancel={finish} onLostPointerCapture={finish}
+    title="Przytrzymaj i przeciągnij w dół lub w górę • dwuklik: dopasuj automatycznie"
+    onPointerDown={start}
+    onLostPointerCapture={e=>{if(drag.current?.id===e.pointerId)finish();}}
     onDoubleClick={e=>{e.preventDefault();onReset();}}
     onKeyDown={e=>{
       const next=e.key==="ArrowDown"?height+20:e.key==="ArrowUp"?height-20:e.key==="Home"?OSC_MIN_HEIGHT:e.key==="End"?OSC_MAX_HEIGHT:null;
       if(next!==null){e.preventDefault();e.stopPropagation();onCommit(clampOscHeight(next));}
     }}>
-    <span className="h-1 w-12 rounded-full bg-sky-100/65" aria-hidden="true"/>
+    <span className="h-1 w-16 rounded-full bg-sky-100/80" aria-hidden="true"/>
   </div>;
 }
 
@@ -152,7 +212,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
  const change=(name:OscillatorName,patch:Partial<OscillatorSettings>)=>setSettings(prev=>{const next={...prev,[name]:{...defaultsFor(name),...prev[name],...patch}};try{localStorage.setItem("fx-scanner-oscillator-settings-v1",JSON.stringify(next));}catch{}return next;});
  const data=React.useMemo(()=>active.map(name=>({name,config:{...defaultsFor(name),...settings[name]},calc:calculate(name,candles,{...defaultsFor(name),...settings[name]})})),[active,candles,settings]);
  if(!active.length)return null;
- return <div ref={panelsRef} data-oscillator-sync="v2" className="mt-2 w-full min-w-0 space-y-2" aria-label="Panele oscylatorów">
+ return <div ref={panelsRef} data-oscillator-sync="v2" className="mt-2 w-full min-w-0 shrink-0 space-y-2 [overflow-anchor:none]" aria-label="Panele oscylatorów">
  {data.map(({name,calc,config})=>{
   const width=Math.max(1,projection?.width ?? snapshot?.chartWidth ?? 900),height=clampOscHeight(resizingHeights[name] ?? config.manualPanelHeight ?? autoPlotHeight ?? 200),pad=8;
   const [plotLeft,plotRight]=projection&&snapshot?syncClipBounds(projection,snapshot):[0,0];
@@ -193,7 +253,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
   const last=calc.lines[0][hoverIndex>=0?hoverIndex:candles.length-1];
   const hasSignal=["Price Momentum Oscillator","MACD","OsMA","Awesome Oscillator","Accelerator Oscillator"].includes(name);
   const hasLevels=["RSI","Stochastic","CCI","Williams %R","DeMarker","ADX","Aroon"].includes(name);
-  return <div key={name} className="overflow-hidden rounded-xl border border-sky-400/25 bg-[#081426]">
+  return <div key={name} className="shrink-0 overflow-hidden rounded-xl border border-sky-400/25 bg-[#081426]">
     <div className="flex items-center justify-between border-b border-sky-400/10 px-3 py-1.5"><span className="text-xs font-bold text-slate-100">{name} <span title="Universal Oscillator Sync V2" className="ml-1 text-[9px] font-normal text-slate-400">SYNC V2</span> <span className="ml-2 text-cyan-300">{Number.isFinite(last)?last.toFixed(name==="Price Momentum Oscillator"?4:2):'—'}</span></span><div className="flex items-center gap-2"><button type="button" onClick={()=>setEditing(v=>v===name?null:name)} title={`Ustawienia ${name}`} aria-label={`Ustawienia ${name}`} className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white">⚙</button><button type="button" onClick={()=>onRemove(name)} title={`Usuń ${name}`} className="rounded px-2 text-slate-400 hover:bg-white/10 hover:text-white" aria-label={`Usuń ${name}`}>×</button></div></div>
     {editing===name&&<div className="flex flex-wrap items-end gap-3 border-b border-sky-400/20 bg-[#10243e] p-3">
       <label className="flex flex-col gap-1 text-[11px] text-slate-300">Wysokość panelu (px)
@@ -247,6 +307,7 @@ export function OscillatorPanels({snapshot,active,onRemove,crosshairTime,onCross
       onResize={h=>setResizingHeights(prev=>({...prev,[name]:h}))}
       onCommit={h=>{change(name,{manualPanelHeight:h});setResizingHeights(prev=>({...prev,[name]:undefined}));}}
       onReset={()=>{change(name,{manualPanelHeight:undefined});setResizingHeights(prev=>({...prev,[name]:undefined}));}}
+      onDiscard={()=>setResizingHeights(prev=>({...prev,[name]:undefined}))}
     />
   </div>;
  })}

@@ -15,7 +15,7 @@ import MarketChart, {
 } from "@/components/MarketChart";
 import type { UTCTimestamp } from "lightweight-charts";
 import { chartSyncKey, type OscillatorChartSnapshot } from "@/components/oscillator-chart-sync";
-import { OSCILLATORS, OscillatorPanels, type OscillatorName } from "@/components/ScannerOscillators";
+import { OSCILLATORS, OSCILLATOR_PANEL_CHROME_HEIGHT, OscillatorPanels, type OscillatorName } from "@/components/ScannerOscillators";
 
 import {
   MousePointer2,
@@ -37,6 +37,25 @@ import {
   CandlestickChart,
   Shapes,
 } from "lucide-react";
+// Native dialogs enter the browser top layer above the fullscreen chart.
+function syncFullscreenSettingsDialog(dialog: HTMLDialogElement | null, shouldOpen: boolean) {
+  if (!dialog || dialog.open === shouldOpen) return;
+  try {
+    if (shouldOpen && typeof dialog.showModal === "function") {
+      dialog.showModal();
+      return;
+    }
+    if (!shouldOpen && typeof dialog.close === "function") {
+      dialog.close();
+      return;
+    }
+  } catch {
+    // Older browsers can reject a native modal; retain an in-fullscreen fallback.
+  }
+  if (shouldOpen) dialog.setAttribute("open", "");
+  else dialog.removeAttribute("open");
+}
+
 const EMA_FAST = 14;
 const WMA_SLOW = 40;
 const ADX_PERIOD = 14;
@@ -2767,7 +2786,7 @@ export default function MarketScannerPage() {
     const preventPageWheel = (event: WheelEvent) => {
       // Keep page scrolling locked, but allow the settings panel to scroll
       // when its contents do not fit the screen.
-      if (event.target instanceof Element && event.target.closest("[data-renko-settings-scroll]")) return;
+      if (event.target instanceof Element && event.target.closest("[data-fx-settings-scroll], [data-renko-settings-scroll]")) return;
       if (!event.ctrlKey && event.cancelable) event.preventDefault();
     };
     window.addEventListener("wheel", preventPageWheel, { capture: true, passive: false });
@@ -2810,6 +2829,8 @@ export default function MarketScannerPage() {
 
   const rightPanelRef = React.useRef<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = React.useState(false);
+  const [settingsFullscreen, setSettingsFullscreen] = React.useState(false);
+  const [fullscreenSettingsHost, setFullscreenSettingsHost] = React.useState<HTMLDialogElement | null>(null);
   const [isLandscape, setIsLandscape] = React.useState(false);
   const [viewportH, setViewportH] = React.useState(800);
 
@@ -3204,12 +3225,15 @@ React.useEffect(() => {
     };
 
     const onFsChange = () => {
-      setIsFullscreen(document.fullscreenElement === rightPanelRef.current);
+      const fullscreen = document.fullscreenElement;
+      const panel = rightPanelRef.current;
+      setIsFullscreen(Boolean(fullscreen && panel && fullscreen === panel));
+      setSettingsFullscreen(Boolean(fullscreen && panel && fullscreen.contains(panel)));
       requestAnimationFrame(syncViewport);
       window.setTimeout(syncViewport, 120);
     };
 
-    syncViewport();
+    onFsChange();
     document.addEventListener("fullscreenchange", onFsChange);
     window.addEventListener("resize", syncViewport);
     window.addEventListener("orientationchange", syncViewport);
@@ -3232,10 +3256,23 @@ React.useEffect(() => {
   }, []);
 
   const landscapeFullscreen = isFullscreen;
-  // A native fullscreen element is the browser's top layer. All dialogs
-  // must be mounted inside it, not in document.body outside that layer.
+  // Use one stable native top-layer host for indicator settings in fullscreen.
+  // Normal mode retains the existing body portals and layout.
   const settingsPortalHost = typeof document === "undefined" ? null
-    : landscapeFullscreen && rightPanelRef.current ? rightPanelRef.current : document.body;
+    : settingsFullscreen ? fullscreenSettingsHost : document.body;
+  const indicatorSettingsOpen = emaPanelOpen || bbPanelOpen || renkoPanelOpen
+    || supertrendPanelOpen || targetsPanelOpen || oscillatorMenuOpen;
+  const closeIndicatorSettings = React.useCallback(() => {
+    setEmaPanelOpen(false);
+    setBbPanelOpen(false);
+    setRenkoPanelOpen(false);
+    setSupertrendPanelOpen(false);
+    setTargetsPanelOpen(false);
+    setOscillatorMenuOpen(false);
+  }, []);
+  React.useLayoutEffect(() => {
+    syncFullscreenSettingsDialog(fullscreenSettingsHost, settingsFullscreen && indicatorSettingsOpen);
+  }, [fullscreenSettingsHost, settingsFullscreen, indicatorSettingsOpen]);
   // Fullscreen = tryb CHART MODE na każdej orientacji.
   // Nie polegamy na orientation state, bo część mobilnych przeglądarek
   // aktualizuje fullscreen/orientation w różnej kolejności.
@@ -3272,12 +3309,12 @@ React.useEffect(() => {
   const availableChartSpace = fitBudget ?? Math.max(220, viewportH - 225);
   const oscillatorCount = activeOscillators.length;
   const oscillatorAutoPlotHeight = oscillatorCount ? Math.max(64, Math.min(200,
-    Math.floor((availableChartSpace * (landscapeFullscreen ? 0.20 : 0.22)) / oscillatorCount - 58))) : 0;
+    Math.floor((availableChartSpace * (landscapeFullscreen ? 0.20 : 0.22)) / oscillatorCount - OSCILLATOR_PANEL_CHROME_HEIGHT))) : 0;
   // Reserve the compact automatic panels. Manually enlarged panels extend
   // downwards without repeatedly resizing or recentering the price chart.
   const fittedChartHeight = Math.max(180, Math.min(
     landscapeFullscreen ? availableChartSpace : Math.max(180, chartHeight),
-    availableChartSpace - oscillatorCount * (oscillatorAutoPlotHeight + 58) - (oscillatorCount ? 8 : 0)
+    availableChartSpace - oscillatorCount * (oscillatorAutoPlotHeight + OSCILLATOR_PANEL_CHROME_HEIGHT) - (oscillatorCount ? 8 : 0)
   ));
 
   React.useEffect(() => {
@@ -4930,7 +4967,7 @@ if (closedNow.length) {
           ref={rightPanelRef}
           className={cn(
             "w-full min-w-0 flex-1",
-            landscapeFullscreen && "h-[100dvh] overflow-y-auto overflow-x-hidden bg-[#071f3e] p-1"
+            landscapeFullscreen && "h-[100dvh] overflow-y-auto overflow-x-hidden [overflow-anchor:none] scroll-auto bg-[#071f3e] p-1"
           )}
         >
           <Card className={cn(
@@ -4995,7 +5032,7 @@ if (closedNow.length) {
 </button>
 {emaPanelOpen && settingsPortalHost ? createPortal(
   <div className="fixed inset-0 z-[11000] flex items-center justify-center bg-[#020b1b]/75 p-3 backdrop-blur-sm" onMouseDown={() => setEmaPanelOpen(false)}>
-    <div role="dialog" aria-modal="true" aria-label="EMA SETTINGS" className="max-h-[92vh] w-full max-w-[440px] overflow-y-auto rounded-3xl border border-cyan-400/40 bg-[linear-gradient(180deg,#103e70,#071b36)] p-5 shadow-[0_24px_80px_rgba(0,0,0,.7),0_0_24px_rgba(14,165,233,.2)]" onMouseDown={(e) => e.stopPropagation()}>
+    <div data-fx-settings-scroll role="dialog" aria-modal="true" aria-label="EMA SETTINGS" className="max-h-[92dvh] w-full max-w-[440px] overflow-y-auto overscroll-contain rounded-3xl border border-cyan-400/40 bg-[linear-gradient(180deg,#103e70,#071b36)] p-5 shadow-[0_24px_80px_rgba(0,0,0,.7),0_0_24px_rgba(14,165,233,.2)]" onMouseDown={(e) => e.stopPropagation()}>
     <div className="flex items-center justify-between">
       <div>
         <div className="text-sm font-semibold text-slate-100">EMA SETTINGS</div>
@@ -5177,7 +5214,8 @@ if (closedNow.length) {
 
   {bbPanelOpen && settingsPortalHost ? createPortal(
   <div
-    className="fixed right-3 top-20 z-[999999] max-h-[calc(100dvh-6rem)] w-[calc(100vw-1.5rem)] max-w-[420px] overflow-y-auto rounded-3xl border border-sky-300/20 bg-[linear-gradient(180deg,#10477f_0%,#0b315c_48%,#082749_100%)] p-5 shadow-[0_24px_60px_rgba(0,0,0,.45),0_0_28px_rgba(14,165,233,.12)] sm:right-5 sm:top-24"
+    data-fx-settings-scroll
+    className="fixed right-3 top-20 z-[999999] max-h-[calc(100dvh-6rem)] w-[calc(100vw-1.5rem)] max-w-[420px] overflow-y-auto overscroll-contain rounded-3xl border border-sky-300/20 bg-[linear-gradient(180deg,#10477f_0%,#0b315c_48%,#082749_100%)] p-5 shadow-[0_24px_60px_rgba(0,0,0,.45),0_0_28px_rgba(14,165,233,.12)] sm:right-5 sm:top-24"
     onClick={(e) => e.stopPropagation()}
     onMouseDown={(e) => e.stopPropagation()}
   >
@@ -5447,7 +5485,7 @@ if (closedNow.length) {
                       {oscillatorMenuOpen && settingsPortalHost && createPortal(
                         <>
                         <div className="fixed inset-0 z-[9998]" onClick={() => setOscillatorMenuOpen(false)} aria-hidden="true" />
-                        <div role="dialog" aria-label="Wybór oscylatorów" className="fixed z-[9999] w-[min(420px,calc(100vw-24px))] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-2xl border border-sky-400/40 bg-[#17243d] p-3 text-white shadow-[0_24px_65px_rgba(0,0,0,.7)]" style={{ top: oscillatorMenuPosition.top, left: oscillatorMenuPosition.left }} onClick={e => e.stopPropagation()}>
+                        <div data-fx-settings-scroll role="dialog" aria-label="Wybór oscylatorów" className="fixed z-[9999] w-[min(420px,calc(100vw-24px))] max-h-[calc(100dvh-24px)] overflow-y-auto overscroll-contain rounded-2xl border border-sky-400/40 bg-[#17243d] p-3 text-white shadow-[0_24px_65px_rgba(0,0,0,.7)]" style={{ top: oscillatorMenuPosition.top, left: oscillatorMenuPosition.left }} onClick={e => e.stopPropagation()}>
                         <div className="mb-2 flex items-center justify-between"><span className="text-xs font-bold text-sky-100">OSCYLATORY PRO</span><button type="button" aria-label="Zamknij oscylatory" onClick={() => setOscillatorMenuOpen(false)} className="rounded px-2 py-1 text-slate-300 hover:bg-white/10">✕</button></div>
                         <div className="mb-3 flex gap-1">{(["favorites","active","all"] as const).map(t => <button type="button" key={t} onClick={() => setOscillatorTab(t)} className={cn("flex-1 rounded-lg border px-2 py-2 text-xs font-semibold", oscillatorTab===t ? "border-sky-400 bg-sky-600 text-white" : "border-white/10 bg-[#0d192e] text-slate-300")}>{t==="favorites"?"★ Ulubione":t==="active"?"Aktywne":"Wszystkie"}</button>)}</div>
                         <div className="grid max-h-[320px] grid-cols-2 gap-1 overflow-y-auto">
@@ -5584,7 +5622,7 @@ if (closedNow.length) {
                   {targetsPanelOpen && settingsPortalHost
                     ? createPortal(
                         <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/60 p-4" onMouseDown={() => setTargetsPanelOpen(false)}>
-                          <div className="w-full max-w-md rounded-2xl border border-sky-300/20 bg-[#071a31] p-5 shadow-2xl" onMouseDown={(e) => e.stopPropagation()}>
+                          <div data-fx-settings-scroll className="max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto overscroll-contain rounded-2xl border border-sky-300/20 bg-[#071a31] p-5 shadow-2xl" onMouseDown={(e) => e.stopPropagation()}>
                             <div className="mb-4">
                               <div className="text-xs font-semibold uppercase tracking-[0.18em] text-sky-200/55">Targets</div>
                               <div className="mt-1 text-lg font-bold text-white">ATR • Stop Loss • Take Profit</div>
@@ -5644,7 +5682,7 @@ if (closedNow.length) {
                 </div>
               </div>
 
-              <div className={cn("min-w-0", landscapeFullscreen && "flex min-h-0 flex-1 flex-col")}>
+              <div className="min-w-0 shrink-0">
 
 <div className={cn(
   "mb-2 flex w-full min-w-0 items-center gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:mb-3 sm:gap-2",
@@ -5890,13 +5928,26 @@ closedTrades.map((t) => (
 
             </CardContent>
           </Card>
+          <dialog
+            ref={setFullscreenSettingsHost}
+            aria-label="Ustawienia wskaźników"
+            data-fx-settings-portal="fullscreen"
+            className="fixed inset-0 z-[2147483647] m-0 h-[100dvh] w-screen max-h-none max-w-none overflow-visible border-0 bg-transparent p-0 text-inherit backdrop:bg-transparent"
+            onCancel={(event) => {
+              event.preventDefault();
+              closeIndicatorSettings();
+            }}
+            onClick={(event) => {
+              if (event.target === event.currentTarget) closeIndicatorSettings();
+            }}
+          />
         </div>
       </div>
 
       <div className="hidden">{flashKey}</div>
     
       {renkoPanelOpen && settingsPortalHost ? createPortal(
-        <div className="fixed inset-0 z-[11001] flex items-start justify-center overflow-y-auto bg-black/25 p-2 pt-16 backdrop-blur-[2px] sm:justify-end sm:p-4 sm:pt-20">
+        <div data-fx-settings-scroll className="fixed inset-0 z-[11001] flex items-start justify-center overflow-y-auto overscroll-contain bg-black/25 p-2 pt-16 backdrop-blur-[2px] sm:justify-end sm:p-4 sm:pt-20">
           <div className="flex max-h-[calc(100dvh-5rem)] w-full max-w-[620px] flex-col overflow-hidden rounded-[18px] sm:max-h-[calc(100dvh-6rem)] sm:rounded-[22px] border border-emerald-300/35 bg-[#07182c] text-white shadow-[0_30px_90px_rgba(0,0,0,.55),0_0_35px_rgba(34,197,94,.10)]">
             <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-5 py-4">
               <div>
@@ -6078,7 +6129,7 @@ closedTrades.map((t) => (
       ) : null}
 
       {supertrendPanelOpen && settingsPortalHost ? createPortal(
-        <div className="fixed inset-0 z-[11001] flex items-start justify-end overflow-y-auto bg-black/25 p-4 pt-20 backdrop-blur-[2px]">
+        <div data-fx-settings-scroll className="fixed inset-0 z-[11001] flex items-start justify-end overflow-y-auto overscroll-contain bg-black/25 p-4 pt-20 backdrop-blur-[2px]">
           <div className="w-full max-w-[760px] overflow-hidden rounded-[22px] border border-emerald-300/35 bg-[#07182c] text-white shadow-[0_30px_90px_rgba(0,0,0,.55),0_0_35px_rgba(34,197,94,.10)]">
             <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
               <div>
