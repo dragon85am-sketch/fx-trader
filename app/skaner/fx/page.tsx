@@ -2,6 +2,7 @@
 
 import type { DrawTool } from "@/components/DrawingsLayer";
 import React from "react";
+import { DEFAULT_FORMATION_V5, type FormationV5Settings } from "@/lib/fx-scanner/formations-v5";
 import { FX_SCANNER_SYMBOLS } from "@/lib/fx-scanner/symbols";
 import { scoreLiquiditySweep } from "@/lib/fx-scanner/engine";
 import { evaluateAuto4, liquidityMetric, computeLiquidityScores as sharedLiquidityScores } from "@/lib/fx-scanner/auto4-core";
@@ -2745,7 +2746,9 @@ export default function MarketScannerPage() {
   const [supertrendEnabled, setSupertrendEnabled] = React.useState(false);
   const [patternsEnabled, setPatternsEnabled] = React.useState(false);
   // Experimental only. Always start with the previous, separately verified V2.
-  const [formationMode, setFormationMode] = React.useState<"V2" | "V3">("V2");
+  const [formationMode, setFormationMode] = React.useState<"V2" | "V3" | "V5">("V2");
+  const [formationV5Settings, setFormationV5Settings] = React.useState<FormationV5Settings>({ ...DEFAULT_FORMATION_V5 });
+  const [formationSettingsOpen, setFormationSettingsOpen] = React.useState(false);
   const formationV3Available = tf === "M1" || tf === "M5";
   const [oscillatorMenuOpen, setOscillatorMenuOpen] = React.useState(false);
   const [oscillatorMenuPosition, setOscillatorMenuPosition] = React.useState({ top: 90, left: 24 });
@@ -3237,7 +3240,7 @@ React.useEffect(() => {
   const settingsPortalHost = typeof document === "undefined" ? null
     : settingsFullscreen ? fullscreenSettingsHost : document.body;
   const indicatorSettingsOpen = emaPanelOpen || bbPanelOpen || renkoPanelOpen
-    || supertrendPanelOpen || targetsPanelOpen || oscillatorMenuOpen;
+    || supertrendPanelOpen || targetsPanelOpen || oscillatorMenuOpen || formationSettingsOpen;
   const closeIndicatorSettings = React.useCallback(() => {
     setEmaPanelOpen(false);
     setBbPanelOpen(false);
@@ -3245,6 +3248,7 @@ React.useEffect(() => {
     setSupertrendPanelOpen(false);
     setTargetsPanelOpen(false);
     setOscillatorMenuOpen(false);
+    setFormationSettingsOpen(false);
   }, []);
   React.useLayoutEffect(() => {
     syncFullscreenSettingsDialog(fullscreenSettingsHost, settingsFullscreen && indicatorSettingsOpen);
@@ -5428,18 +5432,51 @@ if (closedNow.length) {
                     >
                       <Shapes className="h-3.5 w-3.5" strokeWidth={2.2} /> FORMACJE
                     </button>
-                    {patternsEnabled && formationV3Available ? (
-                      <button
-                        type="button"
-                        aria-pressed={formationMode === "V3"}
-                        title={formationMode === "V3" ? "V3 TEST: BOS + retest. Kliknij, aby wrócić do V2." : "Włącz test Formacje PRO V3: BOS + retest"}
-                        onClick={() => setFormationMode(v => v === "V3" ? "V2" : "V3")}
-                        className={cn("shrink-0 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold sm:text-sm",
-                          formationMode === "V3" ? FX_GLOW_ON : FX_GLOW_OFF)}
-                      >
-                        {formationMode === "V3" ? "V3 TEST" : "V2"}
-                      </button>
-                    ) : null}
+                    {patternsEnabled && (
+                      <>
+                        <select aria-label="Tryb formacji" title="Tryb formacji" value={!formationV3Available && formationMode === "V3" ? "V2" : formationMode}
+                          onChange={e => setFormationMode(e.target.value as "V2" | "V3" | "V5")}
+                          className="shrink-0 rounded-full border border-sky-400/40 bg-[#0d192e] px-2 py-1.5 text-xs font-bold text-sky-100">
+                          <option value="V2">V2</option>
+                          {formationV3Available && <option value="V3">V3 TEST</option>}
+                          <option value="V5">V5 PRO TEST</option>
+                        </select>
+                        <button type="button" aria-label="Ustawienia Formacje V5" aria-expanded={formationSettingsOpen}
+                          title="Ustawienia Formacje V5" onClick={() => { setFormationMode("V5"); setFormationSettingsOpen(v => !v); }}
+                          className={cn(FX_GEAR_BASE, formationSettingsOpen ? FX_GEAR_ON : FX_GEAR_OFF)}>
+                          <GearIcon className="h-[18px] w-[18px]" />
+                        </button>
+                      </>
+                    )}
+                    {formationSettingsOpen && settingsPortalHost && createPortal(
+                      <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4" onClick={() => setFormationSettingsOpen(false)}>
+                        <div role="dialog" aria-modal="true" aria-label="Formacje V5 PRO" data-fx-settings-scroll
+                          className="max-h-[calc(100dvh-32px)] w-full max-w-[400px] overflow-y-auto rounded-2xl border border-sky-400/40 bg-[#17243d] p-4 text-white shadow-xl"
+                          onClick={e => e.stopPropagation()}>
+                          <div className="mb-3 flex items-center justify-between">
+                            <span className="font-bold">FORMACJE V5 PRO TEST</span>
+                            <button type="button" aria-label="Zamknij ustawienia formacji" onClick={() => setFormationSettingsOpen(false)}>✕</button>
+                          </div>
+                          {([
+                            ["trend","Trend Continuation PRO (HH/HL, LL/LH)"],
+                            ["reversal","Pin Bar Reversal PRO (Candles / HA)"],
+                            ["renko","Renko PRO (2 zamknięte cegły)"],
+                            ["ema","EMA 200 (kontynuacja)"],
+                            ["pmo","PMO 35/20/10"],
+                            ["adx","ADX ≥ 25 (kontynuacja)"],
+                            ["sweep","Liquidity Sweep (reversal)"],
+                            ["choch","CHoCH (reversal)"],
+                          ] as const).map(([key,label]) => (
+                            <label key={key} className="flex items-center justify-between gap-3 border-b border-white/10 py-2 text-sm">
+                              {label}
+                              <input className="accent-sky-500" type="checkbox" checked={formationV5Settings[key]}
+                                onChange={e => setFormationV5Settings(v => ({...v, [key]:e.target.checked}))}/>
+                            </label>
+                          ))}
+                          <p className="mt-3 text-xs text-slate-300">Tylko zamknięte świece i cegły. Sygnały nie uruchamiają stref. Renko AUTO może przebudowywać historyczne cegły po zmianie Box Size.</p>
+                          <button type="button" className="mt-3 rounded border border-sky-400/40 px-3 py-1 text-xs" onClick={() => setFormationV5Settings({...DEFAULT_FORMATION_V5})}>Przywróć domyślne</button>
+                        </div>
+                      </div>, settingsPortalHost)}
 
 
                     <div className="relative shrink-0">
@@ -5723,7 +5760,8 @@ if (closedNow.length) {
                   supertrendUpColor={supertrendSettings.upColor}
                   supertrendDownColor={supertrendSettings.downColor}
                   patternsEnabled={patternsEnabled}
-                  formationMode={formationV3Available ? formationMode : "V2"}
+                  formationMode={!formationV3Available && formationMode === "V3" ? "V2" : formationMode}
+                  formationV5Settings={formationV5Settings}
                   onOscillatorSnapshot={activeOscillators.length ? setOscillatorSnapshot : undefined}
                   onCrosshairTimeChange={onMainOscillatorCrosshair}
                   externalCrosshairTime={oscillatorExternalTime}

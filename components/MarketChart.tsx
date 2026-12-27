@@ -3,6 +3,7 @@
 // FX TRADE VANTAGE-SMOOTH V5.1: stable viewport/RENKO + low-latency interaction.
 
 import React from "react";
+import { DEFAULT_FORMATION_V5, detectFormationV5, projectV5Renko, type FormationV5Settings, type FormationV5Signal } from "../lib/fx-scanner/formations-v5";
 import { chartSyncKey, type OscillatorChartSnapshot, type SyncCandle } from "./oscillator-chart-sync";
 import DrawingsLayer, { type DrawTool, type TradeZoneCanvasSpec } from "./DrawingsLayer";
 import {
@@ -116,7 +117,8 @@ type Props = {
   supertrendUpColor?: string;
   supertrendDownColor?: string;
   patternsEnabled?: boolean;
-  formationMode?: "V2" | "V3";
+  formationMode?: "V2" | "V3" | "V5";
+  formationV5Settings?: Readonly<FormationV5Settings>;
   fullscreenMode?: boolean;
   analysisZones?: AnalysisZone[];
   analysisLines?: AnalysisLine[];
@@ -729,6 +731,7 @@ function buildSupertrendLines(
 type CandlePattern = {
   time: UTCTimestamp;
   confirmedThrough: UTCTimestamp;
+  setup?: FormationV5Signal["setup"];
   bosThrough?: UTCTimestamp; // V3 only: closed structural breakout before retest
   label: string;
   side: "BUY" | "SELL" | "NEUTRAL";
@@ -1504,6 +1507,7 @@ supertrendUpColor = "#22c55e",
 supertrendDownColor = "#ef4444",
 patternsEnabled = false,
 formationMode = "V2",
+formationV5Settings = DEFAULT_FORMATION_V5,
 fullscreenMode = false,
 onVisibleLogicalRangeChange,
 onChartPlotWidthChange,
@@ -1656,17 +1660,37 @@ externalCrosshairTime,
 
   const getFormationSignals = React.useCallback((raw: CandlestickData[]) => {
     const closed = closedFormationCandles(raw, tf);
-    const mode = formationMode === "V3" && (tf === "M1" || tf === "M5") ? "V3" : "V2";
-    const key = `${symbol}|${tf ?? ""}|${mode}`;
+    const mode = formationMode === "V5" ? "V5" : formationMode === "V3" && (tf === "M1" || tf === "M5") ? "V3" : "V2";
+    const v5 = renko ? { ...formationV5Settings, reversal: false } : formationV5Settings;
+    const key = `${symbol}|${tf ?? ""}|${mode}|${mode === "V5" ? JSON.stringify(v5) : ""}`;
     const cache = formationCacheRef.current;
     // Live updates replace the forming bar; reuse the closed-candle result.
     // Identity comparison also invalidates the cache after a history correction.
     if (cache && cache.key === key && cache.candles.length === closed.length &&
         cache.candles.every((c, i) => c === closed[i])) return cache.signals;
-    const signals = mode === "V3" ? detectFormationProV3(closed, tf) : detectCandlePatterns(closed);
+    const signals: CandlePattern[] = mode === "V5"
+      ? detectFormationV5(closed.map(b => ({ ...b, time: Number(b.time) })), FORMATION_TF_SECONDS[tf ?? ""], v5)
+          .map(p => ({ ...p, time: p.time as UTCTimestamp, confirmedThrough: p.confirmedThrough as UTCTimestamp }))
+      : mode === "V3" ? detectFormationProV3(closed, tf) : detectCandlePatterns(closed);
     formationCacheRef.current = { candles: closed, signals, key };
     return signals;
-  }, [symbol, tf, formationMode]);
+  }, [symbol, tf, formationMode, formationV5Settings, renko]);
+
+  const projectCurrentFormations = React.useCallback((
+    displayed: CandlestickData[], signals: CandlePattern[], isRenko: boolean,
+    timeframe?: string, raw: CandlestickData[] = [], sourceTf = timeframe, pmoFilter = false
+  ): FormationPlacement[] => {
+    if (formationMode !== "V5" || !isRenko) {
+      return projectFormationSignals(displayed, signals, isRenko, timeframe, raw, sourceTf, pmoFilter);
+    }
+    const now = Date.now() / 1000;
+    const step = FORMATION_TF_SECONDS[timeframe ?? ""], sourceStep = FORMATION_TF_SECONDS[sourceTf ?? ""];
+    const closed = closedFormationCandles(raw, timeframe).map(b => ({ ...b, time: Number(b.time) }));
+    const typed = signals.filter((p): p is CandlePattern & FormationV5Signal => p.setup !== undefined && p.side !== "NEUTRAL");
+    return projectV5Renko(displayed as (FormationDisplayBar & { time: UTCTimestamp })[], typed, closed, step, sourceStep, now, formationV5Settings)
+      .map(({ signal, bar }) => ({ signal: { ...signal, time: signal.time as UTCTimestamp, confirmedThrough: signal.confirmedThrough as UTCTimestamp }, bar }))
+      .slice(-40);
+  }, [formationMode, formationV5Settings]);
 
 
   // Read the actual rendered series (including live updates), not the raw OHLC
@@ -3141,7 +3165,7 @@ kineticScroll: {
     } catch {}
 
     const placements = patternsEnabled
-      ? projectFormationSignals(safeForChart, getFormationSignals(safeRaw), renko, tf, safeRaw, renkoCandles.length ? renkoSourceTf ?? tf : tf, renkoPmoFilter)
+      ? projectCurrentFormations(safeForChart, getFormationSignals(safeRaw), renko, tf, safeRaw, renkoCandles.length ? renkoSourceTf ?? tf : tf, renkoPmoFilter)
       : [];
     formationPlacementsRef.current = placements;
 
@@ -3448,6 +3472,7 @@ kineticScroll: {
     currentRenkoBox,
     patternsEnabled,
     getFormationSignals,
+    projectCurrentFormations,
     activeShowTradeLines,
     activeLevels,
     applyTradeLinesWithLevels,
@@ -3543,7 +3568,7 @@ kineticScroll: {
       displayCacheRef.current = renkoData;
 
       const placements = patternsEnabled
-        ? projectFormationSignals(renkoData, getFormationSignals(safeRaw), true, tf, safeRaw, renkoCandles.length ? renkoSourceTf ?? tf : tf, renkoPmoFilter)
+        ? projectCurrentFormations(renkoData, getFormationSignals(safeRaw), true, tf, safeRaw, renkoCandles.length ? renkoSourceTf ?? tf : tf, renkoPmoFilter)
         : [];
       const labelsChanged = formationPlacementsChanged(formationPlacementsRef.current, placements);
       formationPlacementsRef.current = placements;
@@ -3633,7 +3658,7 @@ kineticScroll: {
         ? snapshotLogicalViewport()
         : null;
       const placements = patternsEnabled
-        ? projectFormationSignals(ha, getFormationSignals(safeRaw), false, tf)
+        ? projectCurrentFormations(ha, getFormationSignals(safeRaw), false, tf)
         : [];
       const labelsChanged = formationPlacementsChanged(formationPlacementsRef.current, placements);
       formationPlacementsRef.current = placements;
@@ -3666,7 +3691,7 @@ kineticScroll: {
     // the cursor to that stale last candle.
     displayCacheRef.current = safeRaw;
     const placements = patternsEnabled
-      ? projectFormationSignals(safeRaw, getFormationSignals(safeRaw), false, tf)
+      ? projectCurrentFormations(safeRaw, getFormationSignals(safeRaw), false, tf)
       : [];
     const labelsChanged = formationPlacementsChanged(formationPlacementsRef.current, placements);
     formationPlacementsRef.current = placements;
@@ -3708,6 +3733,7 @@ kineticScroll: {
     detached,
     patternsEnabled,
     getFormationSignals,
+    projectCurrentFormations,
     scheduleOverlayRefresh,
     applyIndicators,
     pricePrecision,
