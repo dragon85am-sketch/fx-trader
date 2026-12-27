@@ -4,6 +4,7 @@ import type { DrawTool } from "@/components/DrawingsLayer";
 import React from "react";
 import { DEFAULT_RIBBON, RIBBON_PRESETS, RIBBON_TFS, normalizeRibbonSettings, type RibbonSettings, type RibbonTf, type RibbonBar } from "@/lib/fx-scanner/trend-ribbon";
 import { DEFAULT_FORMATION_V5, type FormationV5Settings } from "@/lib/fx-scanner/formations-v5";
+import { DEFAULT_FORMATION_V2, normalizeV2Settings, type V2Settings } from "@/lib/fx-scanner/formations-v2";
 import { FX_SCANNER_SYMBOLS } from "@/lib/fx-scanner/symbols";
 import { scoreLiquiditySweep } from "@/lib/fx-scanner/engine";
 import { evaluateAuto4, liquidityMetric, computeLiquidityScores as sharedLiquidityScores } from "@/lib/fx-scanner/auto4-core";
@@ -2807,6 +2808,23 @@ export default function MarketScannerPage() {
     setFormationSettingsOpen(false);
   };
   const formationV3Available = tf === "M1" || tf === "M5";
+  const formationV2Active = formationMode === "V2" || (formationMode === "V3" && !formationV3Available);
+  const [formationV2Settings, setFormationV2Settings] = React.useState<V2Settings>({...DEFAULT_FORMATION_V2});
+  const [formationV2Draft, setFormationV2Draft] = React.useState<V2Settings>({...DEFAULT_FORMATION_V2});
+  const [formationV2Error, setFormationV2Error] = React.useState("");
+  React.useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("fxtrade:formation-v2:settings-v2");
+      if (saved !== null) setFormationV2Settings(normalizeV2Settings(JSON.parse(saved)));
+      else setFormationV2Settings({...DEFAULT_FORMATION_V2, pmo:window.localStorage.getItem("fxtrade:formation-v2:pmo-v1") === "1"});
+    } catch { /* Defaults if persisted data is unavailable. */ }
+  }, []);
+  React.useEffect(() => {
+    if (formationSettingsOpen && formationV2Active) {
+      setFormationV2Draft({...formationV2Settings});
+      setFormationV2Error("");
+    }
+  }, [formationSettingsOpen, formationV2Active, formationV2Settings]);
   const [oscillatorMenuOpen, setOscillatorMenuOpen] = React.useState(false);
   const [oscillatorMenuPosition, setOscillatorMenuPosition] = React.useState({ top: 90, left: 24 });
   const [oscillatorTab, setOscillatorTab] = React.useState<"all" | "active" | "favorites">("all");
@@ -5253,8 +5271,8 @@ if (closedNow.length) {
                     >
                       <Shapes className="h-3.5 w-3.5" strokeWidth={2.2} /> FORMACJE
                     </button>
-<button data-fx-toolbar-gear="true" type="button" aria-label="Ustawienia Formacje V5" aria-expanded={formationSettingsOpen}
-                          title="Ustawienia Formacje V5" onClick={toggleFormationV5Settings}
+<button data-fx-toolbar-gear="true" type="button" aria-label="Ustawienia formacji" aria-expanded={formationSettingsOpen}
+                          title="Ustawienia formacji" onClick={toggleFormationV5Settings}
                           className={cn(FX_GEAR_BASE, formationSettingsOpen ? FX_GEAR_ON : FX_GEAR_OFF)}>
                           <GearIcon className="h-[18px] w-[18px]" />
                         </button>
@@ -5262,7 +5280,7 @@ if (closedNow.length) {
 <select aria-label="Tryb formacji" title="Tryb formacji" value={!formationV3Available && formationMode === "V3" ? "V2" : formationMode}
                           onChange={e => setFormationMode(e.target.value as "V2" | "V3" | "V5")}
                           className="shrink-0 rounded-full border border-sky-400/40 bg-[#0d192e] px-2 py-1.5 text-xs font-bold text-sky-100">
-                          <option value="V2">V2</option>
+                          <option value="V2">V2 PRO</option>
                           {formationV3Available && <option value="V3">V3 TEST</option>}
                           <option value="V5">V5 PRO TEST</option>
                         </select>
@@ -5703,7 +5721,47 @@ if (closedNow.length) {
   </div>,
   settingsPortalHost
 ) : null}
-{formationSettingsOpen && settingsPortalHost && createPortal(
+{formationSettingsOpen && formationV2Active && settingsPortalHost && createPortal(
+                      <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4" onClick={() => setFormationSettingsOpen(false)}>
+                        <div role="dialog" aria-modal="true" aria-label="Formacje V2 PRO" data-fx-settings-scroll
+                          className="max-h-[calc(100dvh-32px)] w-full max-w-[400px] overflow-y-auto rounded-2xl border border-sky-400/40 bg-[#17243d] p-4 text-white shadow-xl"
+                          onClick={e => e.stopPropagation()}>
+                          <div className="mb-3 flex items-center justify-between">
+                            <span className="font-bold">FORMACJE V2 PRO</span>
+                            <button type="button" aria-label="Zamknij ustawienia V2" onClick={() => setFormationSettingsOpen(false)}>✕</button>
+                          </div>
+                          <p className="mb-2 text-xs text-slate-300">Candles / HA. Zmiany zostaną zastosowane po zapisaniu.</p>
+                          {([
+                            ["trend","Trend Continuation PRO (HH/HL, LL/LH)"],
+                            ["reversal","Pin Bar Reversal PRO (Candles / HA)"],
+                            ["ema","EMA 50 + nachylenie (kontynuacja)"],
+                            ["pmo","PMO 35/20/10"],
+                            ["adx","ADX ≥ 20 + przewaga DI ≥ 3 (kontynuacja)"],
+                            ["sweep","Liquidity Sweep (reversal)"],
+                            ["choch","CHoCH (reversal)"],
+                            ["fvg","Detector FVG (aktywne strefy)"],
+                          ] as const).map(([key,label]) => (
+                            <label key={key} className="flex items-center justify-between gap-3 border-b border-white/10 py-2 text-sm">
+                              <span>{label}</span>
+                              <input className="shrink-0 accent-sky-500" type="checkbox" checked={formationV2Draft[key]}
+                                onChange={e => setFormationV2Draft(v => ({...v, [key]:e.target.checked}))}/>
+                            </label>
+                          ))}
+                          <p className="mt-3 text-xs text-slate-300">Tylko zamknięte świece OHLC. FVG jest nakładką, nie filtrem BUY/SELL. Ustawienia Renko pozostają osobne.</p>
+                          {formationV2Error && <p role="alert" className="mt-2 text-xs text-rose-300">{formationV2Error}</p>}
+                          <div className="mt-3 flex items-center justify-between gap-2">
+                            <button type="button" className="rounded border border-sky-400/40 px-3 py-1.5 text-xs" onClick={() => setFormationV2Draft({...DEFAULT_FORMATION_V2})}>Przywróć domyślne</button>
+                            <button type="button" className="rounded border border-teal-400/50 bg-teal-900 px-4 py-1.5 text-xs font-bold hover:bg-teal-800" onClick={() => {
+                              try {
+                                window.localStorage.setItem("fxtrade:formation-v2:settings-v2", JSON.stringify(formationV2Draft));
+                                setFormationV2Settings({...formationV2Draft});
+                                setFormationSettingsOpen(false);
+                              } catch { setFormationV2Error("Nie udało się zapisać ustawień w przeglądarce."); }
+                            }}>Zapisz</button>
+                          </div>
+                        </div>
+                      </div>, settingsPortalHost)}
+{formationSettingsOpen && !formationV2Active && settingsPortalHost && createPortal(
                       <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4" onClick={() => setFormationSettingsOpen(false)}>
                         <div role="dialog" aria-modal="true" aria-label="Formacje V5 PRO" data-fx-settings-scroll
                           className="max-h-[calc(100dvh-32px)] w-full max-w-[400px] overflow-y-auto rounded-2xl border border-sky-400/40 bg-[#17243d] p-4 text-white shadow-xl"
@@ -5967,6 +6025,7 @@ if (closedNow.length) {
                   ribbonMtf={ribbonMtfSnapshot.symbol.toUpperCase()===selected.symbol.toUpperCase()?ribbonMtfSnapshot.bars:undefined}
                   patternsEnabled={patternsEnabled}
                   formationMode={!formationV3Available && formationMode === "V3" ? "V2" : formationMode}
+                  formationV2Settings={formationV2Settings}
                   formationV5Settings={formationV5Settings}
                   onOscillatorSnapshot={activeOscillators.length ? setOscillatorSnapshot : undefined}
                   onCrosshairTimeChange={onMainOscillatorCrosshair}

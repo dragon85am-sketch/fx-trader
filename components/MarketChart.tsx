@@ -5,6 +5,7 @@
 import React from "react";
 import { DEFAULT_RIBBON, RIBBON_TFS, RIBBON_SECONDS, computeTrendRibbon, projectTrendRibbon, normalizeRibbonSettings, type RibbonSettings, type RibbonBar, type RibbonResult, type RibbonMarker, type RibbonDisplayBar, type RibbonTf } from "../lib/fx-scanner/trend-ribbon";
 import { DEFAULT_FORMATION_V5, detectFormationV5, projectV5Renko, type FormationV5Settings, type FormationV5Signal } from "../lib/fx-scanner/formations-v5";
+import { DEFAULT_FORMATION_V2, detectFormationV2, detectV2Fvg, type V2Settings, type V2Fvg } from "../lib/fx-scanner/formations-v2";
 import { chartSyncKey, type OscillatorChartSnapshot, type SyncCandle } from "./oscillator-chart-sync";
 import DrawingsLayer, { type DrawTool, type TradeZoneCanvasSpec } from "./DrawingsLayer";
 import {
@@ -122,6 +123,7 @@ type Props = {
   ribbonMtf?: Partial<Record<RibbonTf, readonly RibbonBar[]>>;
   patternsEnabled?: boolean;
   formationMode?: "V2" | "V3" | "V5";
+  formationV2Settings?: Readonly<V2Settings>;
   formationV5Settings?: Readonly<FormationV5Settings>;
   fullscreenMode?: boolean;
   analysisZones?: AnalysisZone[];
@@ -1514,6 +1516,7 @@ ribbonSettings = DEFAULT_RIBBON,
 ribbonMtf,
 patternsEnabled = false,
 formationMode = "V2",
+formationV2Settings = DEFAULT_FORMATION_V2,
 formationV5Settings = DEFAULT_FORMATION_V5,
 fullscreenMode = false,
 onVisibleLogicalRangeChange,
@@ -1674,7 +1677,7 @@ externalCrosshairTime,
     const closed = closedFormationCandles(raw, tf);
     const mode = formationMode === "V5" ? "V5" : formationMode === "V3" && (tf === "M1" || tf === "M5") ? "V3" : "V2";
     const v5 = renko ? { ...formationV5Settings, reversal: false } : formationV5Settings;
-    const key = `${symbol}|${tf ?? ""}|${mode}|${mode === "V5" ? JSON.stringify(v5) : ""}`;
+    const key = `${symbol}|${tf ?? ""}|${mode}|${mode === "V5" ? JSON.stringify(v5) : ""}|${mode === "V2" ? (renko ? "RENKO" : JSON.stringify(formationV2Settings)) : ""}`;
     const cache = formationCacheRef.current;
     // Live updates replace the forming bar; reuse the closed-candle result.
     // Identity comparison also invalidates the cache after a history correction.
@@ -1683,10 +1686,13 @@ externalCrosshairTime,
     const signals: CandlePattern[] = mode === "V5"
       ? detectFormationV5(closed.map(b => ({ ...b, time: Number(b.time) })), FORMATION_TF_SECONDS[tf ?? ""], v5)
           .map(p => ({ ...p, time: p.time as UTCTimestamp, confirmedThrough: p.confirmedThrough as UTCTimestamp }))
-      : mode === "V3" ? detectFormationProV3(closed, tf) : detectCandlePatterns(closed);
+      : mode === "V3" ? detectFormationProV3(closed, tf)
+      : renko ? detectCandlePatterns(closed)
+      : detectFormationV2(closed.map(b=>({...b,time:Number(b.time)})), FORMATION_TF_SECONDS[tf ?? ""], formationV2Settings)
+          .map(p=>({...p,time:p.time as UTCTimestamp,confirmedThrough:p.confirmedThrough as UTCTimestamp}));
     formationCacheRef.current = { candles: closed, signals, key };
     return signals;
-  }, [symbol, tf, formationMode, formationV5Settings, renko]);
+  }, [symbol, tf, formationMode, formationV5Settings, renko, formationV2Settings]);
 
   const projectCurrentFormations = React.useCallback((
     displayed: CandlestickData[], signals: CandlePattern[], isRenko: boolean,
@@ -2008,6 +2014,33 @@ externalCrosshairTime,
     }
     return out;
   }, [ribbonEnabled, ribbonSettings, ribbonMtf]);
+
+  const formationFvgCacheRef = React.useRef<{key:string;bars:CandlestickData[];zones:V2Fvg[]} | null>(null);
+  const formationFvgRects = React.useMemo(() => {
+    if (!patternsEnabled || renko || !formationV2Settings.fvg || formationMode === "V5" ||
+        (formationMode === "V3" && (tf === "M1" || tf === "M5"))) return [];
+    const chart=chartRef.current, series=candleSeriesRef.current, step=FORMATION_TF_SECONDS[tf ?? ""];
+    if(!chart || !series || !step) return [];
+    try {
+      const closed=closedFormationCandles(rawCacheRef.current,tf).slice(-500);
+      if(closed.length<3) return [];
+      const key=`${symbol}|${tf}`,cached=formationFvgCacheRef.current;
+      const zones=cached && cached.key===key && cached.bars.length===closed.length && cached.bars.every((b,i)=>b===closed[i])
+        ? cached.zones : detectV2Fvg(closed.map(b=>({...b,time:Number(b.time)})),step);
+      formationFvgCacheRef.current={key,bars:closed,zones};
+      const scale=chart.timeScale(), width=scale.width();
+      const paneHeight=Math.max(0,(containerRef.current?.clientHeight ?? height)-scale.height());
+      const last=displayCacheRef.current.at(-1);
+      const end=last?scale.timeToCoordinate(last.time as UTCTimestamp):null;
+      if(end==null||width<=0||paneHeight<=0)return [];
+      return zones.flatMap(z=>{
+        const start=scale.timeToCoordinate(z.time as UTCTimestamp),top=series.priceToCoordinate(z.high),bottom=series.priceToCoordinate(z.low);
+        if(start==null||top==null||bottom==null||![start,end,top,bottom].every(Number.isFinite))return [];
+        const x=Math.max(0,start), right=Math.min(width,Math.max(start+4,end+4)),y=Math.max(0,Math.min(top,bottom)),y2=Math.min(paneHeight,Math.max(top,bottom));
+        return right>x&&y2>y?[{...z,x,y,w:right-x,h:y2-y}]:[];
+      });
+    } catch { return []; }
+  }, [patternsEnabled, formationV2Settings, formationMode, renko, tf, symbol, height, candles, overlayTick]);
 
   const patternLabels = React.useMemo(() => {
     if (!patternsEnabled) return [] as Array<{
@@ -4920,6 +4953,18 @@ kineticScroll: {
             </div>
           ) : null}
 
+          {formationFvgRects.length ? (
+            <svg className="pointer-events-none absolute inset-0 z-[5] h-full w-full overflow-hidden" aria-label="Aktywne strefy FVG">
+              {formationFvgRects.map(z=>(
+                <g key={`${z.time}|${z.side}`} data-fvg-side={z.side}>
+                  <rect x={z.x} y={z.y} width={z.w} height={z.h}
+                    fill={z.side==="BUY"?"rgba(45,212,191,0.12)":"rgba(251,113,133,0.12)"}
+                    stroke={z.side==="BUY"?"#2dd4bf":"#fb7185"} strokeOpacity=".7" strokeDasharray="4 3"/>
+                  {z.w>=35 && z.h>=12 ? <text x={z.x+4} y={z.y+10} fill={z.side==="BUY"?"#5eead4":"#fda4af"} fontSize="9">FVG</text> : null}
+                </g>
+              ))}
+            </svg>
+          ) : null}
           {ribbonEnabled && ribbonLabels.length ? (
             <div className="pointer-events-none absolute inset-0 z-[17] overflow-hidden">
               {ribbonLabels.map(m => (
