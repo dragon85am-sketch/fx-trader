@@ -5024,7 +5024,7 @@ kineticScroll: {
                   </div>
                   <div className={`flex items-center justify-between gap-1 ${compact?"mt-1":"mt-2.5"}`}>
                     <span className="text-[9px] font-bold tracking-wider text-slate-400">KIERUNEK MTF</span>
-                    <span className="text-[9px] font-medium tabular-nums text-slate-400">{compact?`${available}/${rows.length} · 15 min`:`${available}/${rows.length} TF`}</span>
+                    <span className="text-[9px] font-medium tabular-nums text-slate-400">{compact?`${available}/${rows.length} · AUTO`:`${available}/${rows.length} TF`}</span>
                   </div>
                   <div className={`grid ${tiny?"grid-cols-4": "grid-cols-2"} ${compact?"mt-0.5 gap-0.5":"mt-1.5 gap-1"}`}>
                     {rows.map(({t,trend,current})=>{
@@ -5049,7 +5049,7 @@ kineticScroll: {
                     ))}
                   </div>}
                 </div>
-                {!compact && <div className="border-t border-sky-300/15 px-2.5 py-1.5 text-[9px] font-medium text-slate-400">Zamknięte świece · MTF co 15 min</div>}
+                {!compact && <div className="border-t border-sky-300/15 px-2.5 py-1.5 text-[9px] font-medium text-slate-400" title="Każdy interwał odświeża się po zamknięciu jego świecy (12 s na synchronizację danych).">MTF: po zamknięciu świecy</div>}
               </div>
             );
           })() : null}

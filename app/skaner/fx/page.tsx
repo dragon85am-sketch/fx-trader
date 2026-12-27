@@ -3917,14 +3917,9 @@ if (closedNow.length) {
       }));
 
       try {
-        const ribbonBars: Partial<Record<RibbonTf, RibbonBar[]>> = {};
         const results = await Promise.allSettled(
           POC_TIMEFRAMES.map(async (pocTf) => {
             const candles = await fetchPocCandles(selectedSymbol, pocTf);
-            const ribbonFetchedAt = Date.now()/1000;
-            ribbonBars[pocTf === "D" ? "D1" : pocTf] = candles
-              .filter(b => Number(b.time) + POC_COINBASE_GRANULARITY[pocTf] <= ribbonFetchedAt)
-              .map(b => ({time:Number(b.time),open:b.open,high:b.high,low:b.low,close:b.close}));
             const poc = calcVolumePoc(candles);
 
             if (poc == null || !candles.length) {
@@ -3944,7 +3939,6 @@ if (closedNow.length) {
         );
 
         if (!alive) return;
-        setRibbonMtfSnapshot({symbol:selectedSymbol,bars:ribbonBars});
 
         const cells = results
           .filter(
@@ -3983,17 +3977,123 @@ if (closedNow.length) {
       }
     }
 
-    void refreshPoc();
-
-    const id = window.setInterval(() => {
-      void refreshPoc();
-    }, 15 * 60 * 1000);
+    const period = 15 * 60 * 1000;
+    const settle = 12_000;
+    let timer: number | undefined;
+    // Keep POC's 15-minute cadence, aligned to the same quarter-hour
+    // as Ribbon, to share identical in-flight/cached candle requests.
+    async function runPoc() {
+      await refreshPoc();
+      if (!alive) return;
+      const now = Date.now();
+      const next = (Math.floor((now - settle) / period) + 1) * period + settle;
+      timer = window.setTimeout(() => { void runPoc(); }, Math.max(100, next - now));
+    }
+    void runPoc();
 
     return () => {
       alive = false;
-      window.clearInterval(id);
+      if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [selectedSymbol, source]);
+
+  React.useEffect(() => {
+    if (!ribbonEnabled || !ribbonSettings.dashboard) return;
+    let alive = true;
+    // UTC boundaries, with a small grace period for the collector and the 8s request cache.
+    const settleMs = 12_000;
+    const retryMs = 20_000;
+    type RefreshState = { boundary: number; inFlight: boolean; attempts: number; retryAt: number; clearedBoundary: number };
+    const states = new Map<PocTimeframe, RefreshState>();
+    for (const t of POC_TIMEFRAMES) {
+      states.set(t, { boundary: -Infinity, inFlight: false, attempts: 0, retryAt: Infinity, clearedBoundary: -Infinity });
+    }
+    setRibbonMtfSnapshot({ symbol: selectedSymbol, bars: {} });
+
+    const ribbonTf = (t: PocTimeframe): RibbonTf => t === "D" ? "D1" : t;
+    const boundaryFor = (t: PocTimeframe, nowMs: number) => {
+      const stepMs = POC_COINBASE_GRANULARITY[t] * 1000;
+      return Math.floor((nowMs - settleMs) / stepMs) * stepMs;
+    };
+    const clearDue = (due: PocTimeframe[]) => {
+      if (!due.length) return;
+      setRibbonMtfSnapshot(prev => {
+        if (!alive || prev.symbol !== selectedSymbol) return prev;
+        const bars = { ...prev.bars };
+        for (const t of due) delete bars[ribbonTf(t)];
+        return { symbol: selectedSymbol, bars };
+      });
+    };
+    async function refreshOne(t: PocTimeframe, state: RefreshState, boundary: number) {
+      const step = POC_COINBASE_GRANULARITY[t];
+      const expected = boundary / 1000 - step;
+      let bars: RibbonBar[] | undefined;
+      let retryable = true;
+      try {
+        const candles = await fetchPocCandles(selectedSymbol, t);
+        // Freeze the cutoff at the scheduled boundary, never include the forming candle.
+        const closed = candles.filter(b => Number(b.time) + step <= boundary / 1000)
+          .map(b => ({ time: Number(b.time), open: b.open, high: b.high, low: b.low, close: b.close }));
+        const last = closed.at(-1)?.time;
+        if (last === expected) bars = closed;
+        // A far older last candle often means a closed market. Avoid a futile extra
+        // retry; a missing/just-one-bar-late response still gets one retry.
+        retryable = last === undefined || last >= expected - step;
+      } catch {
+        // Brief network/collector failure: one bounded retry at the same boundary.
+      }
+      if (!alive) return;
+      state.inFlight = false;
+      // Do not publish a result for a superseded boundary if the network was slow
+      // or the tab was suspended. The next tick will request the latest boundary.
+      if (boundaryFor(t, Date.now()) !== boundary) return;
+      if (bars) {
+        const accepted = bars;
+        setRibbonMtfSnapshot(prev => {
+          if (!alive || prev.symbol !== selectedSymbol) return prev;
+          return { symbol: selectedSymbol, bars: { ...prev.bars, [ribbonTf(t)]: accepted } };
+        });
+      }
+      state.retryAt = !bars && retryable && state.attempts < 2 ? Date.now() + retryMs : Infinity;
+    }
+    function runDue() {
+      if (!alive) return;
+      const now = Date.now();
+      const jobs: Array<{ t: PocTimeframe; state: RefreshState; boundary: number }> = [];
+      const expired: PocTimeframe[] = [];
+      for (const t of POC_TIMEFRAMES) {
+        const state = states.get(t)!;
+        const boundary = boundaryFor(t, now);
+        if (state.inFlight) {
+          // A hung/slow previous request must not keep an old trend looking current.
+          if (boundary > state.clearedBoundary) { expired.push(t); state.clearedBoundary = boundary; }
+          continue;
+        }
+        if (boundary > state.boundary) {
+          state.boundary = boundary;
+          state.attempts = 0;
+          state.retryAt = Infinity;
+          if (boundary > state.clearedBoundary) { expired.push(t); state.clearedBoundary = boundary; }
+        } else if (boundary !== state.boundary || now < state.retryAt) continue;
+        state.inFlight = true;
+        state.attempts += 1;
+        state.retryAt = Infinity;
+        jobs.push({ t, state, boundary });
+      }
+      clearDue(expired);
+      for (const { t, state, boundary } of jobs) void refreshOne(t, state, boundary);
+    }
+    runDue();
+    // Cheap clock check only; no HTTP requests between actual close boundaries.
+    const timer = window.setInterval(runDue, 1000);
+    const onVisible = () => { if (document.visibilityState === "visible") runDue(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [selectedSymbol, source, ribbonEnabled, ribbonSettings.dashboard]);
 
   const selected = React.useMemo(
     () => rows.find((r) => r.symbol === selectedSymbol) ?? rows[0],
