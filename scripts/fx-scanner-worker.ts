@@ -2,7 +2,9 @@ import dotenv from "dotenv";
 import crypto from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import { FX_SCANNER_SYMBOLS, fxScannerStorageSymbol } from "../lib/fx-scanner/symbols";
-import { advanceTrade, buildLevels, scan4of4, scoreLiquiditySweep, type Candle, type Levels, type Side } from "../lib/fx-scanner/engine";
+import { advanceTrade, buildLevels, type Candle, type Levels, type Side } from "../lib/fx-scanner/engine";
+import { evaluateAuto4, liquidityMetric, computeLiquidityScores, withSentinel, type Timeframe } from "../lib/fx-scanner/auto4-core";
+import { acceptEntry, replayTrade, type Replay } from "../lib/fx-scanner/auto4-execution";
 dotenv.config({path:".env.local"}); dotenv.config({path:".env"});
 const prisma=new PrismaClient();
 const INTERVALS:{tf:string;db:string;seconds:number}[]=[
@@ -29,20 +31,6 @@ function logStaleOnce(key:string,message:string){
 const EVERY=Math.max(10_000,Number(process.env.FX_SCANNER_INTERVAL_MS||30_000));
 const APP=(process.env.FXTRADE_APP_URL||process.env.NEXT_PUBLIC_APP_URL||"").replace(/\/$/,"");
 const KEY=process.env.FX_SCANNER_WORKER_KEY||"";
-type PendingSetup={side:Side;levels:Levels;signalTime:number};
-
-async function loadReadySetup(storageSymbol:string,tf:string):Promise<PendingSetup|null>{
-  const row=await prisma.fxScannerReadySetup.findUnique({where:{storageSymbol_tf:{storageSymbol,tf}}});
-  if(!row)return null;
-  return {side:row.side as Side,levels:{side:row.side as Side,entry:row.entry,sl:row.sl,tps:[row.tp1,row.tp2,row.tp3],rr:row.rr},signalTime:Math.floor(row.signalTime.getTime()/1000)};
-}
-async function saveReadySetup(instrument:string,storageSymbol:string,tf:string,setup:PendingSetup){
-  await prisma.fxScannerReadySetup.upsert({
-    where:{storageSymbol_tf:{storageSymbol,tf}},
-    create:{instrument,storageSymbol,tf,side:setup.side,signalTime:new Date(setup.signalTime*1000),entry:setup.levels.entry,sl:setup.levels.sl,tp1:setup.levels.tps[0],tp2:setup.levels.tps[1],tp3:setup.levels.tps[2],rr:setup.levels.rr},
-    update:{instrument,side:setup.side,signalTime:new Date(setup.signalTime*1000),entry:setup.levels.entry,sl:setup.levels.sl,tp1:setup.levels.tps[0],tp2:setup.levels.tps[1],tp3:setup.levels.tps[2],rr:setup.levels.rr},
-  });
-}
 async function clearReadySetup(storageSymbol:string,tf:string){
   await prisma.fxScannerReadySetup.deleteMany({where:{storageSymbol,tf}});
 }
@@ -63,6 +51,8 @@ type WeeklyTrade = {
   tp2Hit: boolean;
   tp3Hit: boolean;
   closedAt: Date | null;
+  exitPrice?: number | null;
+  resultR?: number | null;
 };
 
 function zonedParts(date: Date, timeZone = WEEKLY_TZ) {
@@ -110,14 +100,15 @@ function weeklyTradeUnits(t: WeeklyTrade): { value: number; unit: "pips" | "pts"
   if (t.status === "SL") distance = Number.isFinite(Number(t.sl)) ? -Math.abs(Number(t.sl) - entry) : null;
   else if (t.status === "TP2") distance = Number.isFinite(Number(t.tp2)) ? Math.abs(Number(t.tp2) - entry) : null;
   else if (t.status === "TP3") distance = Number.isFinite(Number(t.tp3)) ? Math.abs(Number(t.tp3) - entry) : null;
-  else if (t.status === "TP1_BE") {
-    const target = t.tp2Hit ? Number(t.tp2) : Number(t.tp1);
-    distance = Number.isFinite(target) ? Math.abs(target - entry) : null;
+  else if (t.status === "TP1_BE") distance = 0;
+  if (t.exitPrice != null && Number.isFinite(t.exitPrice)) {
+    // Existing resultR is authoritative for direction; see weekly SELECT below.
+    if (t.resultR != null && Number.isFinite(t.resultR)) distance = Math.sign(t.resultR) * Math.abs(t.exitPrice - entry);
   }
   if (distance == null) return null;
   const symbol = t.instrument.toUpperCase();
   if (symbol === "XAUUSD" || symbol === "XAGUSD") return { value: distance / 0.01, unit: "pips" };
-  if (/^[A-Z]{6}$/.test(symbol)) return { value: distance / (symbol.endsWith("JPY") ? 0.01 : 0.0001), unit: "pips" };
+  if (!isCryptoInstrument(symbol) && /^[A-Z]{6}$/.test(symbol)) return { value: distance / (symbol.endsWith("JPY") ? 0.01 : 0.0001), unit: "pips" };
   return { value: distance, unit: "pts" };
 }
 
@@ -125,20 +116,22 @@ function buildWeeklyStats(trades: WeeklyTrade[]) {
   const rows = new Map<string, { instrument: string; wins: number; losses: number; value: number; unit: "pips" | "pts" }>();
   let wins = 0, losses = 0, totalPips = 0, totalPoints = 0;
   for (const t of trades) {
-    const win = t.status === "TP2" || t.status === "TP3";
-    if (win) wins++; else if (t.status === "SL") losses++;
+    const outcome = t.resultR != null && Number.isFinite(t.resultR)
+      ? Math.sign(t.resultR) : t.status === "TP2" || t.status === "TP3" ? 1 : t.status === "SL" ? -1 : 0;
+    const win = outcome > 0;
+    if (win) wins++; else if (outcome < 0) losses++;
     const r = weeklyTradeUnits(t);
     const key = t.instrument.toUpperCase();
     const unit = r?.unit ?? (key.endsWith("USDT") ? "pts" : "pips");
     const row = rows.get(key) ?? { instrument: key, wins: 0, losses: 0, value: 0, unit };
-    if (win) row.wins++; else if (t.status === "SL") row.losses++;
+    if (win) row.wins++; else if (outcome < 0) row.losses++;
     if (r) {
       row.value += r.value;
       if (r.unit === "pips") totalPips += r.value; else totalPoints += r.value;
     }
     rows.set(key, row);
   }
-  const total = wins + losses;
+  const total = trades.length;
   return { total, wins, losses, winRate: total ? (wins / total) * 100 : 0, totalPips, totalPoints, rows: [...rows.values()].sort((a,b)=>a.instrument.localeCompare(b.instrument)) };
 }
 
@@ -156,7 +149,7 @@ async function maybeSendWeeklyReport() {
   const trades = await prisma.fxScannerTrade.findMany({
     where: { status: { in: ["TP2", "TP3", "TP1_BE", "SL"] }, closedAt: { gte: start, lte: now } },
     orderBy: { closedAt: "asc" },
-    select: { instrument:true,status:true,entry:true,sl:true,tp1:true,tp2:true,tp3:true,tp1Hit:true,tp2Hit:true,tp3Hit:true,closedAt:true },
+    select: { instrument:true,status:true,entry:true,sl:true,tp1:true,tp2:true,tp3:true,tp1Hit:true,tp2Hit:true,tp3Hit:true,closedAt:true,exitPrice:true,resultR:true },
   });
   const stats = buildWeeklyStats(trades as WeeklyTrade[]);
   const ok = await telegram({
@@ -169,7 +162,33 @@ async function maybeSendWeeklyReport() {
     console.log(`[FX-WORKER] WEEKLY ${weekKey} sent: ${stats.total} closed trades, WR=${stats.winRate.toFixed(1)}%`);
   }
 }
-async function candles(symbol:string,interval:string,seconds:number){const cutoff=new Date(Math.floor(Date.now()/1000/seconds)*seconds*1000);const rows=await prisma.$queryRaw<DbC[]>`SELECT "bucket","open","high","low","close","ticks" FROM "MarketCandle" WHERE "symbol"=${symbol} AND "interval"=${interval} AND "bucket" < ${cutoff} ORDER BY "bucket" DESC LIMIT 260`;return rows.reverse().map(r=>({time:Math.floor(new Date(r.bucket).getTime()/1000),open:Number(r.open),high:Number(r.high),low:Number(r.low),close:Number(r.close),volume:r.ticks})) as Candle[];}
+function rowCandle(r:DbC):Candle {return {time:Math.floor(new Date(r.bucket).getTime()/1000),open:Number(r.open),high:Number(r.high),low:Number(r.low),close:Number(r.close),volume:r.ticks};}
+async function candles(symbol:string,interval:string,seconds:number,nowMs=Date.now()){
+  const cutoff=new Date(Math.floor(nowMs/1000/seconds)*seconds*1000);
+  const rows=await prisma.$queryRaw<DbC[]>`SELECT "bucket","open","high","low","close","ticks" FROM "MarketCandle" WHERE "symbol"=${symbol} AND "interval"=${interval} AND "bucket" < ${cutoff} ORDER BY "bucket" DESC LIMIT 299`;
+  return rows.reverse().map(rowCandle);
+}
+async function readEntryMinute(symbol:string,nowMs:number) {
+  const bucket=new Date(Math.floor(nowMs/60_000)*60_000);
+  const rows=await prisma.$queryRaw<(DbC & {lastAt:Date|null})[]>`SELECT "bucket","open","high","low","close","ticks","lastAt" FROM "MarketCandle" WHERE "symbol"=${symbol} AND "interval"='1min' AND "bucket"=${bucket} LIMIT 1`;
+  const r=rows[0];
+  if(!r||!r.lastAt||!(r.ticks>0))return null;
+  const candle=rowCandle(r);
+  return {candle,quote:{price:candle.close,lastAtMs:new Date(r.lastAt).getTime(),bucket:candle.time}};
+}
+const v2Id=(storage:string,tf:string,side:Side,signalTime:Date)=>crypto.createHash("sha1").update(`${storage}|${tf}|${side}|${signalTime.toISOString()}|AUTO4_EXECUTION_V2`).digest("hex");
+async function replayNewTrade(storage:string,display:string,levels:Levels,openedAt:Date):Promise<Replay>{
+  const from=new Date(Math.floor(openedAt.getTime()/60_000)*60_000);
+  const nowMs=Date.now();
+  const to=new Date(Math.floor(nowMs/60_000)*60_000);
+  const rows=await prisma.$queryRaw<DbC[]>`SELECT "bucket","open","high","low","close","ticks" FROM "MarketCandle" WHERE "symbol"=${storage} AND "interval"='1min' AND "bucket">=${from} AND "bucket"<${to} ORDER BY "bucket" ASC LIMIT 50001`;
+  if(rows.length>50000)return {status:null,tp1Hit:false,tp2Hit:false,tp3Hit:false,blocked:"REPLAY_LIMIT_MANUAL_REVIEW"};
+  return replayTrade(levels,openedAt.getTime(),rows.map(rowCandle),nowMs,(start,end)=>{
+    if(isCryptoInstrument(display))return false;
+    for(let t=start;t<end;t+=60)if(!isFxWeeklyClosed(new Date(t*1000)))return false;
+    return true;
+  });
+}
 async function telegram(payload:any){
   const tag=`${payload?.type||"UNKNOWN"} ${payload?.instrument||""} ${payload?.tf||""}`.trim();
   if(!APP||!KEY){console.error(`[FX-WORKER] TELEGRAM ${tag} ERROR: FXTRADE_APP_URL/FX_SCANNER_WORKER_KEY missing`);return false;}
@@ -216,7 +235,13 @@ function tradeCloseMetrics(
   return { exitPrice, resultR, closeReason: status };
 }
 
-async function scanOne(display:string,tf:string,db:string,tfSeconds:number){if(isFxWeeklyClosed()&&!isCryptoInstrument(display)){logStaleOnce(`${display}|${tf}|MARKET_CLOSED`,`[FX-WORKER] MARKET CLOSED (FX WEEKLY SESSION) ${display} ${tf} — scan paused; crypto only`);return;}const storage=fxScannerStorageSymbol(display),cs=await candles(storage,db,tfSeconds);if(cs.length<45){logStaleOnce(`${storage}|${tf}|NODATA`,`[FX-WORKER] NO DATA ${display} ${tf} candles=${cs.length}/45 — scan skipped`);return;}if(!isFresh(cs,tfSeconds)){const latest=cs[cs.length-1];const ageSec=Math.max(0,Math.floor(Date.now()/1000)-latest.time);logStaleOnce(`${storage}|${tf}|STALE`,`[FX-WORKER] STALE ${display} ${tf} age=${ageSec}s limit=${tfSeconds*(STALE_MULTIPLIER+1)}s — 4/4/READY/ENTRY skipped`);return;}const active=await prisma.fxScannerTrade.findFirst({where:{storageSymbol:storage,tf,status:"ACTIVE"},orderBy:{openedAt:"desc"}});if(active){
+async function scanOne(display:string,tf:Timeframe,db:string,tfSeconds:number,cs:Candle[],liquidity:number,snapshotAt:number){
+  if(isFxWeeklyClosed()&&!isCryptoInstrument(display)){
+    logStaleOnce(`${display}|${tf}|MARKET_CLOSED`,`[FX-WORKER] MARKET CLOSED ${display} ${tf}`);return;
+  }
+  const storage=fxScannerStorageSymbol(display);
+  const active=await prisma.fxScannerTrade.findFirst({where:{storageSymbol:storage,tf,status:"ACTIVE"},orderBy:{openedAt:"desc"}});
+  if(active){
   if(!active.telegramSignal){
     const sent=await telegram({type:"SIGNAL",deliveryKey:`SIGNAL:${active.id}`,instrument:active.instrument,side:active.side,tf:active.tf,rr:active.rr,entry:active.entry,sl:active.sl,tp1:active.tp1,tp2:active.tp2,tp3:active.tp3,timeISO:active.openedAt.toISOString()});
     if(sent)await prisma.fxScannerTrade.update({where:{id:active.id},data:{telegramSignal:true}});
@@ -229,11 +254,18 @@ async function scanOne(display:string,tf:string,db:string,tfSeconds:number){if(i
     tps: [active.tp1, active.tp2, active.tp3],
     rr: active.rr,
   };
-  const result = advanceTrade(
-    cs, active.side as Side, levels,
-    Math.floor(active.signalTime.getTime() / 1000),
-    active.tp1Hit, active.tp2Hit,
-  );
+  // Existing active trades retain their pre-upgrade lifecycle; new trades
+  // are replayed from their actual recorded opening time on complete M1 only.
+  const isNew=active.id===v2Id(storage,tf,active.side as Side,active.signalTime);
+  if(!isNew && (cs.length<45||!isFresh(cs,tfSeconds)))return;
+  const modernResult=isNew?await replayNewTrade(storage,display,levels,active.openedAt):null;
+  if(modernResult?.blocked){
+    logStaleOnce(`${storage}|${tf}|REPLAY`,`[FX-WORKER] REPLAY WAIT ${display} ${tf} ${modernResult.blocked}`);return;
+  }
+  if (modernResult && ((active.tp1Hit&&!modernResult.tp1Hit)||(active.tp2Hit&&!modernResult.tp2Hit))) {
+    logStaleOnce(`${storage}|${tf}|REPLAY_REVISION`,`[FX-WORKER] REPLAY REVISION ${display} ${tf} — do not regress persisted milestones`);return;
+  }
+  const result=modernResult??advanceTrade(cs.slice(-260),active.side as Side,levels,Math.floor(active.signalTime.getTime()/1000),active.tp1Hit,active.tp2Hit);
   if (result.status) {
     // Optimistic guard: a second worker/overlapping scan cannot close the same trade twice.
     const changed = await prisma.fxScannerTrade.updateMany({
@@ -242,9 +274,11 @@ async function scanOne(display:string,tf:string,db:string,tfSeconds:number){if(i
         status: result.status,
         tp1Hit: result.tp1Hit,
         tp2Hit: result.tp2Hit,
-        tp3Hit: false,
-        ...tradeCloseMetrics(result.status, levels),
-        closedAt: new Date(),
+        tp3Hit: String(result.status) === "TP3",
+        ...(modernResult && modernResult.exitPrice!=null && modernResult.resultR!=null
+            ? {exitPrice:modernResult.exitPrice,resultR:modernResult.resultR,closeReason:modernResult.closeReason??result.status}
+            : tradeCloseMetrics(result.status,levels)),
+        closedAt: modernResult?.closedAtMs ? new Date(modernResult.closedAtMs) : new Date(),
       },
     });
     if (changed.count === 1) {
@@ -263,6 +297,7 @@ async function scanOne(display:string,tf:string,db:string,tfSeconds:number){if(i
       }
     }
   } else if (result.tp1Hit !== active.tp1Hit || result.tp2Hit !== active.tp2Hit) {
+    if (isNew && (active.tp1Hit && !result.tp1Hit || active.tp2Hit && !result.tp2Hit)) return;
     // TP1 is an ACTIVE milestone. Keep Entry/initial SL/TPs immutable in the DB.
     await prisma.fxScannerTrade.updateMany({
       where: { id: active.id, status: "ACTIVE" },
@@ -271,7 +306,48 @@ async function scanOne(display:string,tf:string,db:string,tfSeconds:number){if(i
   }
   return;
 }
-const found=scan4of4(cs);if(found.side){const sweepScore=scoreLiquiditySweep(cs,found.side);console.log(`[FX-WORKER] SWEEP SCORE ${display} ${tf} ${found.side} ${sweepScore.score}/100 confirmed=${sweepScore.confirmed}`);}if(found.count!==4||!found.side){await clearReadySetup(storage,tf);return;}const signal=cs[cs.length-1];if(!signal)return;let setup=await loadReadySetup(storage,tf);if(!setup||setup.side!==found.side){const lv=buildLevels(cs,found.side);if(!lv)return;setup={side:found.side,levels:lv,signalTime:signal.time};await saveReadySetup(display,storage,tf,setup);console.log(`[FX-WORKER] READY ${display} ${tf} ${found.side} entry=${lv.entry} — persisted, waiting for CLOSED candle confirmation`);return;}if(signal.time<=setup.signalTime)return;const confirmed=setup.side==="BUY"?signal.close>setup.levels.entry:signal.close<setup.levels.entry;if(!confirmed){console.log(`[FX-WORKER] WAIT ENTRY ${display} ${tf} ${setup.side} close=${signal.close} entry=${setup.levels.entry}`);return;}const lv=setup.levels;const signalTime=new Date(signal.time*1000),id=crypto.createHash("sha1").update(`${storage}|${tf}|${setup.side}|${signalTime.toISOString()}`).digest("hex");let trade;try{trade=await prisma.fxScannerTrade.create({data:{id,instrument:display,storageSymbol:storage,tf,side:setup.side,confirmation:4,signalTime,entry:lv.entry,sl:lv.sl,tp1:lv.tps[0],tp2:lv.tps[1],tp3:lv.tps[2],rr:lv.rr}});}catch(e:any){if(e?.code!=="P2002")console.error(`[FX-WORKER] TRADE CREATE ERROR ${display} ${tf}`,e?.message||e);return;}await clearReadySetup(storage,tf);const ok=await telegram({type:"SIGNAL",deliveryKey:`SIGNAL:${trade.id}`,instrument:trade.instrument,side:trade.side,tf:trade.tf,rr:trade.rr,entry:trade.entry,sl:trade.sl,tp1:trade.tp1,tp2:trade.tp2,tp3:trade.tp3,timeISO:trade.openedAt.toISOString()});if(ok)await prisma.fxScannerTrade.update({where:{id:trade.id},data:{telegramSignal:true}});console.log(`[FX-WORKER] ACTIVE ${display} ${tf} ${setup.side} — candle CLOSED beyond ENTRY`);}
+  // Old READY rows must never become ACTIVE using their historical price.
+  await clearReadySetup(storage,tf);
+  const nowMs=Date.now();
+  const found=evaluateAuto4(cs,tf,liquidity,nowMs);
+  if(!found.ready||!found.side||found.signalTime===undefined)return;
+  // Do not mix normalization across two different closed TF buckets.
+  if(Math.floor(snapshotAt/1000/tfSeconds)!==Math.floor(nowMs/1000/tfSeconds))return;
+  const signalTime=new Date(found.signalTime*1000);
+  const id=v2Id(storage,tf,found.side,signalTime);
+  const existing=await prisma.fxScannerTrade.findFirst({where:{storageSymbol:storage,tf,side:found.side,signalTime}});
+  if(existing)return;
+  // Preserve the deployed engine's SL / TP distances; the shared core owns
+  // confirmation only. Sentinel supplies the expected forming-bar convention.
+  const plan=buildLevels(withSentinel(found.closed,tf),found.side);
+  if(!plan)return;
+  const snapshot=await readEntryMinute(storage,Date.now());
+  if(!snapshot)return;
+  const accepted=acceptEntry({plan,tf,signalTime:found.signalTime,quote:snapshot.quote,nowMs:Date.now(),sinceSignal:[snapshot.candle]});
+  if(!accepted.ok){
+    logStaleOnce(`${storage}|${tf}|${accepted.reason}`,`[FX-WORKER] ENTRY WAIT ${display} ${tf} ${accepted.reason}`);
+    return;
+  }
+  let trade;
+  try {
+    trade=await prisma.$transaction(async tx=>{
+      // Serialize new entries for this symbol/TF across new worker replicas.
+      // Non-blocking lock also prevents a waiting transaction accepting an old quote.
+      const lock=await tx.$queryRaw<{locked:boolean}[]>`SELECT pg_try_advisory_xact_lock(hashtext(${storage}),hashtext(${tf})) AS locked`;
+      if(!lock[0]?.locked)return null;
+      const duplicate=await tx.fxScannerTrade.findFirst({where:{storageSymbol:storage,tf,OR:[{status:"ACTIVE"},{side:found.side!,signalTime}]}});
+      if(duplicate)return null;
+      const final=acceptEntry({plan,tf,signalTime:found.signalTime!,quote:snapshot.quote,nowMs:Date.now(),sinceSignal:[snapshot.candle]});
+      if(!final.ok)return null;
+      const lv=final.levels;
+      return tx.fxScannerTrade.create({data:{id,instrument:display,storageSymbol:storage,tf,side:found.side!,confirmation:4,signalTime,openedAt:new Date(final.openedAtMs),entry:lv.entry,sl:lv.sl,tp1:lv.tps[0],tp2:lv.tps[1],tp3:lv.tps[2],rr:lv.rr}});
+    });
+  }catch(e:any){if(e?.code!=="P2002")console.error(`[FX-WORKER] TRADE CREATE ERROR ${display} ${tf}`,e?.message||e);return;}
+  if(!trade)return;
+  const ok=await telegram({type:"SIGNAL",deliveryKey:`SIGNAL:${trade.id}`,instrument:trade.instrument,side:trade.side,tf:trade.tf,rr:trade.rr,entry:trade.entry,sl:trade.sl,tp1:trade.tp1,tp2:trade.tp2,tp3:trade.tp3,timeISO:trade.openedAt.toISOString()});
+  if(ok)await prisma.fxScannerTrade.update({where:{id:trade.id},data:{telegramSignal:true}});
+  console.log(`[FX-WORKER] ACTIVE V2 ${display} ${tf} ${found.side} ENTRY=${trade.entry} quoteAge=${trade.openedAt.getTime()-snapshot.quote.lastAtMs}ms 4/4 liquidity=${liquidity}`);
+}
 // Limit catch-up notifications after a restart; never mark an unsent notification as sent.
 // This does not provide exactly-once delivery across crashes or multiple worker replicas.
 const CLOSED_RETRY_BATCH_SIZE = 2;
@@ -294,7 +370,34 @@ async function retryClosedTelegram(){
   }
 }
 
-async function cycle(){try{await retryClosedTelegram();}catch(e:any){console.error(`[FX-WORKER] CLOSED TELEGRAM RETRY ERROR`,e?.message||e);}try{await maybeSendWeeklyReport();}catch(e:any){console.error(`[FX-WORKER] WEEKLY ERROR`,e?.message||e);}for(const display of FX_SCANNER_SYMBOLS)for(const x of INTERVALS)try{await scanOne(display,x.tf,x.db,x.seconds)}catch(e:any){console.error(`[FX-WORKER] ${display} ${x.tf}`,e?.message||e);}}
+async function cycle(){
+  try{await retryClosedTelegram();}catch(e:any){console.error("[FX-WORKER] CLOSED TELEGRAM RETRY ERROR",e?.message||e);}
+  try{await maybeSendWeeklyReport();}catch(e:any){console.error("[FX-WORKER] WEEKLY ERROR",e?.message||e);}
+  const symbols=FX_SCANNER_SYMBOLS.filter(s=>!isFxWeeklyClosed()||isCryptoInstrument(s));
+  for(const x of INTERVALS){
+    const tf=x.tf as Timeframe;
+    const at=Date.now();
+    const snapshots:{display:string;cs:Candle[];metric:ReturnType<typeof liquidityMetric>}[]=[];
+    for(let i=0;i<symbols.length;i+=6) {
+      const loaded=await Promise.all(symbols.slice(i,i+6).map(async display=>{
+        try{
+          const cs=await candles(fxScannerStorageSymbol(display),x.db,x.seconds,at);
+          return {display,cs,metric:liquidityMetric(cs,tf,at)};
+        }catch(e:any){console.error("[FX-WORKER] SNAPSHOT ERROR",display,tf,e?.message||e);return {display,cs:[] as Candle[],metric:null};}
+      }));
+      snapshots.push(...loaded);
+    }
+    const eligible=snapshots.filter(s=>s.metric!==null);
+    const scores=computeLiquidityScores(eligible.map(s=>s.metric!));
+    const scoreMap=new Map(eligible.map((s,i)=>[s.display,scores[i]]));
+    for(let i=0;i<snapshots.length;i+=4){
+      await Promise.all(snapshots.slice(i,i+4).map(async s=>{
+        try{await scanOne(s.display,tf,x.db,x.seconds,s.cs,scoreMap.get(s.display)??0,at);}
+        catch(e:any){console.error("[FX-WORKER]",s.display,tf,e?.message||e);}
+      }));
+    }
+  }
+}
 // FAZA 3.5: graceful shutdown. Do not disconnect Prisma while a scan is in flight.
 // Railway must allow enough termination grace time for the current cycle to finish.
 let running = false;

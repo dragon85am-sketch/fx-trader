@@ -4,6 +4,7 @@ import type { DrawTool } from "@/components/DrawingsLayer";
 import React from "react";
 import { FX_SCANNER_SYMBOLS } from "@/lib/fx-scanner/symbols";
 import { scoreLiquiditySweep } from "@/lib/fx-scanner/engine";
+import { evaluateAuto4, liquidityMetric, computeLiquidityScores as sharedLiquidityScores } from "@/lib/fx-scanner/auto4-core";
 import * as XLSX from "xlsx-js-style";
 import { createPortal } from "react-dom";
 import { Card, CardContent, Pill, cn, Button } from "@/components/ui";
@@ -171,6 +172,9 @@ type ClosedTrade = {
   id: string;
   date: string;
   closedAt?: string;
+  exitPrice?: number | null;
+  resultR?: number | null;
+  closeReason?: string | null;
   instrument: string;
   direction: Side;
   tf?: string;
@@ -2044,49 +2048,15 @@ type AutoScanResult = {
 
 const AUTO_SCAN_PROOF_TTL_MS = 10 * 60_000;
 
-function isFreshAutoScanInput(candles: Candle[], tf: Timeframe, nowMs = Date.now()) {
-  if (candles.length < WMA_SLOW + 5) return false;
-  const step = TIMEFRAME_SECONDS[tf];
-  const last = candles[candles.length - 1];
-  const closed = lastClosedCandle(candles);
-  if (!closed || !step) return false;
-  const lastTime = Number(last.time);
-  const closedTime = Number(closed.time);
-  const now = nowMs / 1000;
-  // Existing indicators use the penultimate, completed bar. Never treat a
-  // stale history or an unclosed bar as proof of a new AUTO setup.
-  return Number.isFinite(lastTime) && Number.isFinite(closedTime) &&
-    closedTime < lastTime &&
-    closedTime + step <= now &&
-    lastTime <= now + 5 &&
-    now - lastTime <= 2 * step &&
-    now - (closedTime + step) <= 2 * step;
-}
-
 function evaluateAutoScanner(symbol: string, tf: Timeframe, candles: Candle[], liquidity: number): AutoScanResult {
-  const empty: AutoScanResult = { fresh: false, confirmationCount: 0, confirmationSide: null };
-  if (!isFreshAutoScanInput(candles, tf)) return empty;
-  const best = getBestConfirmation({
-    candles,
-    emaWmaSignal: getEmaWmaSignal(candles),
-    adxDiSignal: getAdxDiSignal(candles).signal,
-  });
-  const result: AutoScanResult = { fresh: true, confirmationCount: best.count, confirmationSide: best.side };
-  // Strict gate: all four directional checks in a single calculation.
-  // Keep the existing liquidity/risk rules; FORMATIONS is never an input.
-  if (best.count !== 4 || !best.side || !Number.isFinite(liquidity) || liquidity < LIQ_THRESHOLD_HIGH) return result;
-  const closed = lastClosedCandle(candles);
-  if (!closed) return result;
-  const levels = buildLevelsLiquidityOnly({
-    candles: candles.slice(0, -1), tickSize: getTickSize(symbol),
-    zoneTicks: 2, side: best.side, signalTime: closed.time,
-  });
-  if (!levels || levels.side !== best.side || levels.tps?.length !== 3 ||
-      ![levels.entry, levels.sl, ...levels.tps].every(Number.isFinite)) return result;
-  return {
-    ...result, levels, signalCandleTime: closed.time,
-    autoReadyProof: { source: "AUTO_4_OF_4", symbol, tf, side: best.side, count: 4, candleTime: closed.time },
-  };
+  const scan = evaluateAuto4(candles, tf, liquidity);
+  const result: AutoScanResult = { fresh: scan.fresh, confirmationCount: scan.count, confirmationSide: scan.side };
+  if (!scan.ready || !scan.side || scan.signalTime === undefined) return result;
+  const candleTime = scan.signalTime as UTCTimestamp;
+  // Browser confirms direction only. ENTRY/SL/TP are exclusively supplied
+  // by the worker's accepted-price ACTIVE record, never a theoretical setup.
+  return { ...result, signalCandleTime: candleTime,
+    autoReadyProof: { source: "AUTO_4_OF_4", symbol, tf, side: scan.side, count: 4, candleTime } };
 }
 
 function hasStrictAutoReady(
@@ -2097,10 +2067,9 @@ function hasStrictAutoReady(
   const step = TIMEFRAME_SECONDS[tf];
   const closedTime = Number(proof?.candleTime);
   const closedAge = Date.now() / 1000 - (closedTime + step);
-  return !!proof && Number.isFinite(closedAge) && closedAge >= 0 && closedAge <= 2 * step && proof.source === "AUTO_4_OF_4" && proof.count === 4 &&
+  return !!proof && Number.isFinite(closedAge) && closedAge >= 0 && closedAge < Math.min(60, step) && proof.source === "AUTO_4_OF_4" && proof.count === 4 &&
     proof.symbol === row.symbol && proof.tf === tf && row.tf === tf &&
     row.confirmationCount === 4 && row.confirmationSide === proof.side &&
-    row.levels?.side === proof.side &&
     Number.isFinite(Number(proof.candleTime)) && Number(proof.candleTime) === Number(row.signalCandleTime) &&
     row.liquidity >= LIQ_THRESHOLD_HIGH;
 }
@@ -2584,6 +2553,9 @@ function resultDistanceForTrade(t: ClosedTrade) {
   const entry = Number(t.entry);
   if (!Number.isFinite(entry)) return null;
 
+  if (t.exitPrice != null && Number.isFinite(t.exitPrice)) {
+    return (t.direction === "BUY" ? 1 : -1) * (t.exitPrice - entry);
+  }
   if (t.status === "SL") {
     const sl = Number(t.sl);
     return Number.isFinite(sl) ? -Math.abs(sl - entry) : null;
@@ -2594,9 +2566,8 @@ function resultDistanceForTrade(t: ClosedTrade) {
     return Number.isFinite(target) ? Math.abs(target - entry) : null;
   }
 
-  // TP1 + BE / TP2 + BE: liczymy najdalszy faktycznie zaliczony target.
-  const target = t.tp2Hit ? Number(t.tp2) : Number(t.tp1);
-  return Number.isFinite(target) ? Math.abs(target - entry) : null;
+  // No partial take-profit is recorded: a return to ENTRY is zero.
+  return t.status === "TP1_BE" ? 0 : null;
 }
 
 function tradeResultUnits(t: ClosedTrade): { value: number; unit: "pips" | "pts" } | null {
@@ -2610,7 +2581,7 @@ function tradeResultUnits(t: ClosedTrade): { value: number; unit: "pips" | "pts"
     return { value: distance / 0.01, unit: "pips" };
   }
 
-  if (/^[A-Z]{6}$/.test(symbol)) {
+  if (!/^(BTC|ETH|SOL|XRP|LTC|BCH|ADA|DOGE|DOT|AVAX|LINK)/.test(symbol) && /^[A-Z]{6}$/.test(symbol)) {
     const pip = symbol.endsWith("JPY") ? 0.01 : 0.0001;
     return { value: distance / pip, unit: "pips" };
   }
@@ -2619,8 +2590,8 @@ function tradeResultUnits(t: ClosedTrade): { value: number; unit: "pips" | "pts"
 }
 
 function buildWeeklyTelegramStats(trades: ClosedTrade[]) {
-  const wins = trades.filter((t) => t.status === "TP2" || t.status === "TP3").length;
-  const losses = trades.filter((t) => t.status === "SL").length;
+  const wins = trades.filter(t => (resultDistanceForTrade(t) ?? 0) > 0).length;
+  const losses = trades.filter(t => (resultDistanceForTrade(t) ?? 0) < 0).length;
   const rowsMap = new Map<string, WeeklyTelegramRow>();
 
   let totalPips = 0;
@@ -2638,8 +2609,8 @@ function buildWeeklyTelegramStats(trades: ClosedTrade[]) {
       unit,
     };
 
-    if (t.status === "SL") row.losses += 1;
-    else row.wins += 1;
+    if (r && r.value < 0) row.losses += 1;
+    else if (r && r.value > 0) row.wins += 1;
 
     if (r) {
       row.value += r.value;
@@ -2650,7 +2621,7 @@ function buildWeeklyTelegramStats(trades: ClosedTrade[]) {
     rowsMap.set(key, row);
   }
 
-  const total = wins + losses;
+  const total = trades.length;
   return {
     total,
     wins,
@@ -3189,7 +3160,7 @@ React.useEffect(() => {
           }
           const entry=Number(t.entry), sl=Number(t.sl), tp1=Number(t.tp1), tp2=Number(t.tp2), tp3=Number(t.tp3);
           const pad=Math.max(getTickSize(row.symbol)*2,Math.abs(entry-sl)*0.04);
-          return {...row,tradeActive:true,side:t.side,signalCandleTime:(Math.floor(new Date(t.signalTime).getTime()/1000) as UTCTimestamp),confirmationCount:4,confirmationSide:t.side,autoReadyProof:undefined,status:"READY" as Status,levels:{side:t.side,entry,sl,tps:[tp1,tp2,tp3],rr:Number(t.rr),zones:[{label:"ENTRY",from:entry-pad,to:entry+pad},{label:"TP1",from:tp1-pad,to:tp1+pad},{label:"TP2",from:tp2-pad,to:tp2+pad},{label:"TP3",from:tp3-pad,to:tp3+pad},{label:"SL",from:sl-pad,to:sl+pad}]}};
+          return {...row,tradeActive:true,tp1Hit:!!t.tp1Hit,tp2Hit:!!t.tp2Hit,side:t.side,signalCandleTime:(Math.floor(new Date(t.signalTime).getTime()/1000) as UTCTimestamp),confirmationCount:4,confirmationSide:t.side,autoReadyProof:undefined,status:"READY" as Status,levels:{side:t.side,entry,sl,tps:[tp1,tp2,tp3],rr:Number(t.rr),zones:[{label:"ENTRY",from:entry-pad,to:entry+pad},{label:"TP1",from:tp1-pad,to:tp1+pad},{label:"TP2",from:tp2-pad,to:tp2+pad},{label:"TP3",from:tp3-pad,to:tp3+pad},{label:"SL",from:sl-pad,to:sl+pad}]}};
         }));
       } catch {}
     };
@@ -3205,6 +3176,8 @@ React.useEffect(() => {
           direction: t.side, tf: t.tf, entry: Number(t.entry),
           tp1: Number(t.tp1), tp2: Number(t.tp2), tp3: Number(t.tp3), sl: Number(t.sl),
           status: t.status, tp1Hit: !!t.tp1Hit, tp2Hit: !!t.tp2Hit, tp3Hit: !!t.tp3Hit,
+          exitPrice: t.exitPrice == null ? null : Number(t.exitPrice),
+          resultR: t.resultR == null ? null : Number(t.resultR), closeReason: t.closeReason ?? null,
         }));
         setClosedTrades(closed);
       } catch {}
@@ -3469,7 +3442,7 @@ React.useEffect(() => {
           r.status === "READY" &&
           r.confirmationSide === directionFilter &&
           (r.confirmationCount ?? 0) === 4 &&
-          (r.tradeActive ? !!r.levels : !!r.autoReadyProof && !!r.levels)
+          r.tradeActive && !!r.levels
       );
     }
 
@@ -3648,6 +3621,7 @@ React.useEffect(() => {
           value,
         }));
 
+        const scanSnapshotAt = Date.now();
         const metrics: Array<{
           symbol: string;
           atrPct: number;
@@ -3658,7 +3632,7 @@ React.useEffect(() => {
         for (const res of results) {
           if (res.status !== "fulfilled") continue;
 
-          const { symbol, candles, volume } = res.value;
+          const { symbol, candles } = res.value;
           const cacheKey = candleCacheKey(symbol, tf);
 
           // The 5-minute scanner refresh must not erase the deeper history of
@@ -3681,22 +3655,18 @@ React.useEffect(() => {
             candlesCache.current.set(cacheKey, candles);
           }
 
-          if (!candles || candles.length < 30) {
-            metrics.push({ symbol, atrPct: 0, volume: 0, candles: candles ?? [] });
+          const metric = liquidityMetric(candles ?? [], tf, scanSnapshotAt);
+          if (!metric) {
+            metrics.push({ symbol, atrPct: NaN, volume: 0, candles: candles ?? [] });
             continue;
           }
-
-          const atr = calcATR14(candles);
-          const closed = lastClosedCandle(candles);
-          const lastClose = closed?.close ?? 0;
-          const atrPct = lastClose > 0 ? atr / lastClose : 0;
-
-          metrics.push({ symbol, atrPct, volume, candles });
+          metrics.push({ symbol, ...metric, candles });
         }
 
-        const liqs = computeLiquidityScores(
-          metrics.map((m) => ({ atrPct: m.atrPct, volume: m.volume }))
-        );
+        const eligible = metrics.filter(m => Number.isFinite(m.atrPct));
+        const scoreMap = new Map(eligible.map((m, i) => [m.symbol, i] as const));
+        const scores = sharedLiquidityScores(eligible.map(m => ({ atrPct: m.atrPct, volume: m.volume })));
+        const liqs = metrics.map(m => { const i = scoreMap.get(m.symbol); return i === undefined ? 0 : scores[i]; });
 
         const patchMap = new Map<string, Partial<Row>>();
         const currentScanCandles = new Map(metrics.map((m) => [m.symbol, m.candles]));
@@ -3746,20 +3716,16 @@ const signal: Signal = supertrendEnabled
     const tp1Hit = tradeActive && !!r.tp1Hit;
     const tp2Hit = tradeActive && !!r.tp2Hit;
     const autoReadyProof = tradeActive ? undefined : evaluated.autoReadyProof;
-    const setupReadyNow = !tradeActive && !!autoReadyProof && !!levels;
+    const setupReadyNow = !tradeActive && !!autoReadyProof;
     const scoreSide: Side | null = evaluated.confirmationSide ?? r.side ?? null;
     const sweepResult = scoreSide ? scoreLiquiditySweep(cs.map(c => ({
       time: Number(c.time), open: c.open, high: c.high, low: c.low, close: c.close
     })), scoreSide) : null;
 
-    const wasOn = scannerPrevRef.current.get(r.symbol) ?? false;
     scannerPrevRef.current.set(r.symbol, setupReadyNow);
 
-    if (!wasOn && setupReadyNow) {
-      beep();
-      triggerFlash(r.symbol);
-      scrollToRow(r.symbol);
-    }
+    // A browser-only READY proof is informational, not an accepted trade.
+    // Do not play the entry alert before the worker records ACTIVE.
 
     const setupReadyPrev = setupPrevRef.current.get(r.symbol) ?? false;
     setupPrevRef.current.set(r.symbol, setupReadyNow);
@@ -4262,7 +4228,7 @@ if (closedNow.length) {
     levels: selectedAutoResult.levels,
     signalCandleTime: selectedAutoResult.signalCandleTime,
     autoReadyProof: selectedAutoResult.autoReadyProof,
-    status: selectedAutoResult.autoReadyProof && selectedAutoResult.levels ? "READY" : "CLOSE",
+    status: selectedAutoResult.autoReadyProof ? "READY" : "CLOSE",
     side: selectedAutoResult.autoReadyProof?.side,
   } : selected;
   const currentAutoReady = !selected.tradeActive && !!selectedAutoResult?.autoReadyProof &&
@@ -4283,7 +4249,7 @@ if (closedNow.length) {
     return {
       side: t.direction, entry: t.entry, sl: t.sl,
       tps: [t.tp1, t.tp2, t.tp3],
-      rr: risk > 0 ? Math.abs(t.tp3 - t.entry) / risk : 0,
+      rr: risk > 0 ? Math.abs(t.tp2 - t.entry) / risk : 0,
       zones: [],
     };
   }, [activePreviewTrade]);
@@ -4300,7 +4266,7 @@ if (closedNow.length) {
   // This is the single source of levels sent to the chart. The gate never
   // authorizes a new zone on FORMATIONS, stale data, or fewer than four checks.
   const scannerChartLevels = previewLevels ??
-    (hasConfirmedActiveTrade ? selected.levels : currentAutoReady ? selectedAutoResult?.levels : undefined);
+    (hasConfirmedActiveTrade ? selected.levels : undefined);
   const displayConfirmationCount = (hasConfirmedActiveTrade || previewLevels) ? 4 :
     selected.tradeActive ? 0 : selectedAutoResult?.confirmationCount ?? 0;
   const displayConfirmationSide = (hasConfirmedActiveTrade || previewLevels)
@@ -4337,36 +4303,29 @@ if (closedNow.length) {
     }).length;
 
     const tp3Reached = sortedTrades.filter((t) => getStatus(t) === "TP3").length;
-    const beCount = sortedTrades.filter((t) => getStatus(t) === "TP1_BE").length;
-    const slCount = sortedTrades.filter((t) => getStatus(t) === "SL").length;
-
-    // "Zyskowny trade" = trade, który osiągnął co najmniej TP1.
-    // Każdy trade liczymy tylko raz, więc TP2/TP3 nie dublują wyniku.
-    const profitableTrades = tp1Reached;
+    const distance = (t: ClosedTrade) => resultDistanceForTrade(t);
+    const outcome = (t: ClosedTrade) => { const d = distance(t); return d == null ? "BRAK DANYCH" : d > 0 ? "ZYSK" : d < 0 ? "STRATA" : "BE"; };
+    const beCount = sortedTrades.filter(t => outcome(t) === "BE").length;
+    const slCount = sortedTrades.filter(t => outcome(t) === "STRATA").length;
+    const profitableTrades = sortedTrades.filter(t => outcome(t) === "ZYSK").length;
     const successRate = totalTrades ? profitableTrades / totalTrades : 0;
     const beRate = totalTrades ? beCount / totalTrades : 0;
     const slRate = totalTrades ? slCount / totalTrades : 0;
     const tp1Rate = totalTrades ? tp1Reached / totalTrades : 0;
     const tp2Rate = totalTrades ? tp2Reached / totalTrades : 0;
     const tp3Rate = totalTrades ? tp3Reached / totalTrades : 0;
-
-    // Ocena końcowa: profitowy, jeśli zyskowne > stratne.
-    const isProfitable = profitableTrades > slCount;
-    const assessment = isProfitable ? "PROFITOWY" : "NIEPROFITOWY";
+    // Add signed R, not the number of winners or touched milestones.
+    const allR = sortedTrades.map(t => {
+      if (t.resultR != null && Number.isFinite(t.resultR)) return t.resultR;
+      const d = distance(t), risk = Math.abs(t.entry - t.sl);
+      return d == null || !Number.isFinite(risk) || risk <= 0 ? null : d / risk;
+    });
+    const sumR = allR.reduce<number>((n,r) => n + (r ?? 0), 0);
+    const isProfitable = !allR.some(r => r == null) && sumR > 0;
+    const assessment = allR.some(r => r == null) ? "BRAK DANYCH" : sumR > 0 ? "DODATNI R" : sumR < 0 ? "UJEMNY R" : "ZERO R";
 
     const tradeRows = sortedTrades.map((t) => {
-      const status = getStatus(t);
-      const reachedTp1 =
-        Boolean(t.tp1Hit) || status === "TP1_BE" || status === "TP2" || status === "TP3";
-
-      const result =
-        status === "SL" && !reachedTp1
-          ? "STRATA"
-          : status === "TP1_BE"
-            ? "BE"
-            : reachedTp1
-              ? "ZYSK"
-              : "STRATA";
+      const result = outcome(t);
 
       const dateValue = (() => {
         try {
@@ -4399,7 +4358,7 @@ if (closedNow.length) {
       ["ZYSKOWNE TRADE'Y", profitableTrades, "", "TP2 OSIĄGNIĘTE", tp2Reached, "", "TP2 %", tp2Rate, ""],
       ["BREAK EVEN", beCount, "", "TP3 OSIĄGNIĘTE", tp3Reached, "", "TP3 %", tp3Rate, ""],
       ["STRATNE / SL", slCount, "", "SKUTECZNOŚĆ", successRate, "", "SL %", slRate, ""],
-      ["OCENA WYNIKU", assessment, "", "DEFINICJA", "Zyskowny = min. TP1", "", "BE %", beRate, ""],
+      ["OCENA WYNIKU", assessment, "", "DEFINICJA", "Zyskowny = wynik > 0", "", "BE %", beRate, ""],
       [],
       ["CLOSED TRADES", "", "", "", "", "", "", "", ""],
       ["Data", "Instrument", "Kierunek", "Wejście", "TP1", "TP2", "TP3", "SL", "Wynik"],
@@ -4419,7 +4378,7 @@ if (closedNow.length) {
       [],
       ["Jak liczymy skuteczność?", "", "", "", "", "", "", "", ""],
       [
-        "Każdy trade liczymy tylko raz. Trade jest zyskowny, jeśli osiągnął co najmniej TP1. Skuteczność = zyskowne trady / wszystkie trady × 100%.",
+        "Każdy trade liczymy raz. TP1 bez realizacji częściowej nie jest zyskiem. BE = 0, skuteczność = dodatnie wyniki / wszystkie trade’y. Wynik R brutto, bez kosztów.",
         "",
         "",
         "",
@@ -4878,16 +4837,14 @@ if (closedNow.length) {
                     ? r.confirmationCount === 4 && !!r.levels && r.status === "READY" &&
                       activeTrades.some((t) => confirmedAutoTrade(t) && t.instrument.toUpperCase() === r.symbol.toUpperCase() &&
                         t.direction === r.side && t.entry === r.levels?.entry && t.sl === r.levels?.sl)
-                    : scannerEnabled && r.status === "READY" && !!r.autoScanAt &&
-                      Date.now() - r.autoScanAt <= AUTO_SCAN_PROOF_TTL_MS &&
-                      hasStrictAutoReady(r, tf));
+                    : false);
                 const waitLiquidity =
                   !isOffline &&
                   (r.confirmationCount ?? 0) === 4 &&
                   !!r.confirmationSide &&
                   r.liquidity < LIQ_THRESHOLD_HIGH;
                 const isFlashing = flashMapRef.current.has(r.symbol);
-                const rowSide = scannerOn ? r.confirmationSide : null;
+                const rowSide = scannerOn && r.tradeActive ? r.confirmationSide : null;
 
                 return (
                   <div
@@ -5818,7 +5775,7 @@ if (closedNow.length) {
                           <td className="px-2 py-2">{formatTradePrice(t.instrument,t.tp1)}</td>
                           <td className="px-2 py-2">{formatTradePrice(t.instrument,t.tp2)}</td>
                           <td className="px-2 py-2">{formatTradePrice(t.instrument,t.tp3)}</td>
-                          <td className="px-2 py-2"><span className="rounded-full bg-cyan-500/15 px-2 py-1 font-bold text-cyan-200">{t.tp2Hit ? 'TP2 HIT' : t.tp1Hit ? 'TP1 HIT' : 'OPEN'}</span>{!confirmedAutoTrade(t) && <span className="ml-1 text-[10px] font-semibold text-amber-300" title="Brak potwierdzonego 4/4 w danych API. Strefy są zablokowane.">BRAK 4/4</span>}</td>
+                          <td className="px-2 py-2"><span className="rounded-full bg-cyan-500/15 px-2 py-1 font-bold text-cyan-200">{t.tp2Hit ? 'TP2 HIT' : t.tp1Hit ? 'TP1 / BE ACTIVE' : 'OPEN'}</span>{!confirmedAutoTrade(t) && <span className="ml-1 text-[10px] font-semibold text-amber-300" title="Brak potwierdzonego 4/4 w danych API. Strefy są zablokowane.">BRAK 4/4</span>}</td>
                           <td className="px-2 py-2"><button type="button" disabled={!confirmedAutoTrade(t)} onClick={() => openTradePreview(t)} title={confirmedAutoTrade(t) ? `Pokaż ${t.instrument} na wykresie` : "Brak potwierdzonego 4/4 w API"} aria-label={`Podgląd transakcji ${t.instrument}`} className="inline-flex h-7 w-8 items-center justify-center rounded-lg border border-cyan-400/35 bg-cyan-500/10 text-cyan-200 transition hover:bg-cyan-500/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"><Eye size={15} /></button></td>
                         </tr>) : <tr><td colSpan={10} className="px-3 py-6 text-center text-sky-100/45">Brak aktywnych transakcji</td></tr>}
                       </tbody>
