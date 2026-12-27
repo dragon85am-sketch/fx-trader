@@ -2936,7 +2936,6 @@ export default function MarketScannerPage() {
   { tool: "BRUSH", icon: Brush, title: "Brush" },
   { tool: "LONG", icon: ArrowUpRight, title: "Long / BUY – pozycja długa" },
   { tool: "SHORT", icon: ArrowDownRight, title: "Short / SELL – pozycja krótka" },
-  { tool: "TEXT", icon: () => <span className="text-lg font-black leading-none" aria-hidden="true">T</span>, title: "Tekst – dodaj notatkę na wykresie" },
 ];
   const [search, setSearch] = React.useState("");
   const [marketCategory, setMarketCategory] = React.useState<MarketCategory>("ALL");
@@ -5894,6 +5893,24 @@ if (closedNow.length) {
     )}
   >
     ⛶
+  </button>
+
+  <button
+    type="button"
+    data-fx-text-tool="true"
+    title="Tekst - kliknij na wykresie, aby dodać notatkę"
+    aria-label="Dodaj tekst na wykresie"
+    aria-pressed={activeDrawTool === "TEXT"}
+    onClick={() => setActiveDrawTool(current => current === "TEXT" ? "SELECT" : "TEXT")}
+    className={cn(
+      "inline-flex h-8 min-w-[72px] shrink-0 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs font-extrabold leading-none transition sm:h-9 xl:h-10 xl:rounded-xl",
+      activeDrawTool === "TEXT"
+        ? "border-cyan-300/70 bg-[linear-gradient(135deg,#0ea5e9,#2563eb)] text-white shadow-[0_0_16px_rgba(14,165,233,.28)]"
+        : "border-cyan-400/40 bg-[#103d65] text-cyan-100 hover:border-cyan-300/80 hover:bg-[#185589] hover:text-white"
+    )}
+  >
+    <span className="text-base font-black leading-none" aria-hidden="true">T</span>
+    <span>TEKST</span>
   </button>
 
   {DRAW_TOOL_BUTTONS.map(({ tool, icon: Icon, title }) => (
