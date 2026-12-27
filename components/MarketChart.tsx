@@ -4933,24 +4933,123 @@ kineticScroll: {
             </div>
           ) : null}
           {ribbonEnabled && ribbonSettings.dashboard && ribbonSettings.visibleTfs.includes(tf as RibbonTf) && ribbonModelRef.current ? (() => {
-            const m = ribbonModelRef.current.model.frames.at(-1);
-            const text = (value:number|null|undefined) => value==null ? "—" : value.toFixed(1);
+            const closedFrames = ribbonModelRef.current.model.frames;
+            const m = closedFrames.at(-1);
+            const compact = height < 290;
+            const tiny = height < 230;
+            // Presentation only: use the same last closed frames as before.
+            const fmt = (value:number|null|undefined, digits = 1) =>
+              value != null && Number.isFinite(value) ? value.toFixed(digits) : "—";
             const shade = (d:string|undefined) => d==="UP"?ribbonSettings.upColor:d==="DOWN"?ribbonSettings.downColor:ribbonSettings.neutralColor;
+            const label = (d:string|undefined) => d==="UP"?"BUY":d==="DOWN"?"SELL":d==="WAIT"?"WAIT":d==="WARMUP"?"WARMUP":"—";
+            const direction = (d:string|undefined) => d==="UP"?"▲":d==="DOWN"?"▼":d==="WAIT"?"•":"—";
+            const rows = RIBBON_TFS.map(t => {
+              const f = t===tf ? m : ribbonMtfFrames[t];
+              return { t, trend:f?.ready?f.trend:undefined, current:t===tf };
+            });
+            const counts = {
+              UP:rows.filter(r=>r.trend==="UP").length,
+              DOWN:rows.filter(r=>r.trend==="DOWN").length,
+              WAIT:rows.filter(r=>r.trend==="WAIT").length,
+            };
+            const available = counts.UP+counts.DOWN+counts.WAIT;
+            const status = m?.ready ? m.trend : "WARMUP";
+            const statusColor = shade(status);
+            // Volatility is relative ATR%, independent of the direction or entry signal.
+            // Compare the last closed candle with the previous 50 closed observations.
+            const atrPercent = (f:typeof m):number|null =>
+              f?.atr!=null && Number.isFinite(f.atr) && f.atr>=0 && Number.isFinite(f.close) && f.close>0
+                ? 100*f.atr/f.close : null;
+            const atrPct = atrPercent(m);
+            const historyAtr = closedFrames.slice(-51,-1).map(atrPercent);
+            const samples = historyAtr.filter((v):v is number => v!==null && Number.isFinite(v)).sort((a,b)=>a-b);
+            const baseline = samples.length===50 ? (samples[24]+samples[25])/2 : null;
+            const ratio = atrPct!==null && Number.isFinite(atrPct) && baseline!==null && baseline>0
+              ? atrPct/baseline : null;
+            const volRatio = ratio!==null && Number.isFinite(ratio) ? ratio : null;
+            const volatility = volRatio===null ? "—" : volRatio>=1.25 ? "HIGH" : volRatio<=0.75 ? "LOW" : "NORMAL";
+            const volColor = volatility==="HIGH" ? "#fbbf24" : volatility==="NORMAL" ? "#7dd3fc" : "#94a3b8";
+            // Four ADX bands, not a percent probability or a new signal.
+            const adx = m?.adx!=null && Number.isFinite(m.adx) && m.adx>=0 && m.adx<=100 ? m.adx : null;
+            const strength = adx===null ? 0 : adx<20 ? 1 : adx<25 ? 2 : adx<40 ? 3 : 4;
+            const strengthText = strength===0 ? "—" : strength===1 ? "SŁABY" : strength===2 ? "UMIARKOWANY" : strength===3 ? "MOCNY" : "BARDZO MOCNY";
+            const strengthColor = strength<=1 ? "#94a3b8" : strength===2 ? "#fbbf24" : status==="UP" || status==="DOWN" ? statusColor : "#7dd3fc";
+            const strengthDirection = strength>=3 && (status==="UP" || status==="DOWN") ? ` · ${label(status)}` : "";
+            const metrics = [
+              {label:"RSI",value:fmt(m?.rsi)},
+              {label:"ADX",value:fmt(m?.adx)},
+              {label:"ATR %",value:fmt(atrPct,2)},
+            ];
             return (
-              <div aria-label="FX Trend Ribbon dashboard" className="pointer-events-none absolute bottom-9 right-[80px] z-[19] w-[180px] rounded-lg border border-sky-400/25 bg-[#081a2ce8] px-2.5 py-2 text-[10px] text-slate-200 shadow-lg">
-                <div className="flex items-center justify-between border-b border-white/10 pb-1 font-bold"><span>FX RIBBON</span><span style={{color:shade(m?.trend)}}>{m?.ready?m.trend:"WARMUP"}</span></div>
-                <div className="mt-1 grid grid-cols-3 gap-1 tabular-nums text-center">
-                  <div className="text-slate-400">RSI<div className="text-slate-100">{text(m?.rsi)}</div></div>
-                  <div className="text-slate-400">ADX<div className="text-slate-100">{text(m?.adx)}</div></div>
-                  <div className="text-slate-400">ATR %<div className="text-slate-100">{m?.atr!=null&&m.close>0?(100*m.atr/m.close).toFixed(2):"—"}</div></div>
+              <div role="region" aria-label="FX Trend Ribbon — kierunek trendu" data-ribbon-dashboard="v3-volatility-adx" data-ribbon-compact={compact?"true":"false"}
+                className="pointer-events-none absolute bottom-9 right-[80px] z-[19] overflow-hidden rounded-xl border border-sky-400/30 bg-[linear-gradient(155deg,#102a42f5,#081726fa_50%)] text-[11px] leading-tight text-slate-200 shadow-[0_8px_24px_rgba(0,0,0,.45)]"
+                style={{width:"min(232px, calc(100% - 88px))",...(tiny?{bottom:28}:{})}}>
+                <div className={`flex items-center justify-between gap-2 border-b border-sky-300/15 px-2.5 ${compact?"py-1":"py-2"}`}
+                  style={{boxShadow:`inset 3px 0 0 ${statusColor}`}}>
+                  <div className="min-w-0">
+                    <div className="whitespace-nowrap text-[11px] font-extrabold tracking-wider text-sky-50">FX RIBBON</div>
+                    {!compact && <div className="mt-0.5 text-[9px] font-medium text-slate-400">{tf} · KIERUNEK</div>}
+                  </div>
+                  <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-1 text-[10px] font-extrabold tracking-wide"
+                    style={{color:statusColor,borderColor:`${statusColor}66`,backgroundColor:`${statusColor}18`}}>
+                    <span aria-hidden="true">{direction(m?.ready?m.trend:undefined)}</span>{label(status)}
+                  </span>
                 </div>
-                <div className="mt-1.5 grid grid-cols-2 gap-x-2 gap-y-0.5 border-t border-white/10 pt-1.5">
-                  {RIBBON_TFS.map(t => {
-                    const f = t===tf ? m : ribbonMtfFrames[t];
-                    return <div key={t} className={`flex justify-between ${t===tf?"font-bold":""}`}><span>{t}</span><span style={{color:shade(f?.trend)}}>{f?.ready?f.trend:"—"}</span></div>;
-                  })}
+                <div className={`px-2.5 ${compact?"py-1":"py-2"}`}>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {metrics.map(metric=>(
+                      <div key={metric.label} className={`min-w-0 rounded-md border border-sky-200/10 bg-[#071827]/70 px-1 text-center ${compact?"py-0.5":"py-1.5"}`}>
+                        <div className="whitespace-nowrap text-[9px] font-semibold tracking-wide text-slate-400">{metric.label}</div>
+                        <div className={`whitespace-nowrap font-bold tabular-nums text-sky-50 ${compact?"text-[11px]":"mt-1 text-[13px]"}`}>{metric.value}</div>
+                      </div>
+                    ))}
+                  </div>
+                  <div data-ribbon-volatility={volatility} className={`flex items-center justify-between gap-1 rounded-md border border-sky-200/10 bg-[#071827]/70 px-1.5 ${compact?"mt-1 py-[1px]":"mt-2 py-1.5"}`}
+                    title="ATR% ostatniej zamkniętej świecy względem mediany poprzednich 50. LOW ≤ 0.75×, HIGH ≥ 1.25×. Zmienność, nie siła sygnału.">
+                    <span className="whitespace-nowrap text-[9px] font-bold tracking-wide text-slate-400">VOLATILITY</span>
+                    <span className="inline-flex items-center gap-1 whitespace-nowrap text-[10px] font-extrabold tabular-nums" style={{color:volColor}}>
+                      {volatility}{volRatio!==null && <span className="font-medium text-slate-400">{volRatio.toFixed(2)}×</span>}
+                    </span>
+                  </div>
+                  <div data-ribbon-strength={strength} className={`rounded-md border border-sky-200/10 bg-[#071827]/70 px-1.5 ${compact?"mt-1 py-[2px]":"mt-2 py-1.5"}`}
+                    title="Siła trendu według ADX: poniżej 20 słaby; od 20 umiarkowany; od 25 mocny; od 40 bardzo mocny. To nie jest procent skuteczności ani sygnał wejścia.">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="whitespace-nowrap text-[9px] font-bold tracking-wide text-slate-400">SIŁA TRENDU</span>
+                      <span className="min-w-0 text-right text-[9px] font-extrabold leading-tight" style={{color:strengthColor}}>{strengthText}{strengthDirection}</span>
+                    </div>
+                    <div role="meter" aria-label="Siła trendu (ADX)" aria-valuemin={0} aria-valuemax={4} aria-valuenow={strength} aria-valuetext={adx===null?"Brak danych":`${strengthText}, ADX ${fmt(adx)}`}
+                      className={`grid grid-cols-4 gap-1 ${compact?"mt-0.5":"mt-1.5"}`}>
+                      {[1,2,3,4].map(level=><span key={level} className={`rounded-sm ${compact?"h-1":"h-1.5"}`} style={{backgroundColor:level<=strength?strengthColor:"#213849"}}/>)}
+                    </div>
+                  </div>
+                  <div className={`flex items-center justify-between gap-1 ${compact?"mt-1":"mt-2.5"}`}>
+                    <span className="text-[9px] font-bold tracking-wider text-slate-400">KIERUNEK MTF</span>
+                    <span className="text-[9px] font-medium tabular-nums text-slate-400">{compact?`${available}/${rows.length} · 15 min`:`${available}/${rows.length} TF`}</span>
+                  </div>
+                  <div className={`grid ${tiny?"grid-cols-4": "grid-cols-2"} ${compact?"mt-0.5 gap-0.5":"mt-1.5 gap-1"}`}>
+                    {rows.map(({t,trend,current})=>{
+                      const c = shade(trend);
+                      return (
+                        <div key={t} data-ribbon-tf={t} data-ribbon-current={current?"true":"false"}
+                          className={`flex min-w-0 items-center justify-between rounded border ${tiny?"gap-0 px-0.5":"gap-1 px-1.5"} ${compact?"py-[1px]":"py-1"} ${current?"border-cyan-400/65 bg-cyan-400/10":"border-sky-200/10 bg-[#081b2c]/80"}`}>
+                          <span className={`whitespace-nowrap font-bold ${tiny?"text-[9px]":"text-[10px]"} ${current?"text-cyan-100":"text-slate-300"}`}>{t}</span>
+                          <span aria-label={trend?label(trend):"Brak gotowych danych"} className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[9px] font-bold" style={{color:c}}>
+                            {trend ? <>{!tiny && <span aria-hidden="true">{direction(trend)}</span>}{label(trend)}</> : "—"}
+                          </span>
+                        </div>
+                      );
+                    })}
+                    <div className={`flex min-w-0 items-center justify-center whitespace-nowrap rounded border border-dashed border-sky-200/15 bg-[#081727] px-1 text-[9px] text-slate-400 ${compact?"py-[1px]":"py-1"}`}>
+                      {available===rows.length?"KOMPLET":`BRAK ${rows.length-available}`}
+                    </div>
+                  </div>
+                  {!tiny && <div className={`grid grid-cols-3 gap-1 rounded-md border border-sky-200/10 bg-[#071523]/80 px-1 text-center tabular-nums ${compact?"mt-1 py-0.5":"mt-2 py-1.5"}`}>
+                    {(["UP","DOWN","WAIT"] as const).map(d=>(
+                      <span key={d} className="whitespace-nowrap text-[9px] font-extrabold" style={{color:shade(d)}}>{direction(d)} {counts[d]} {label(d)}</span>
+                    ))}
+                  </div>}
                 </div>
-                <div className="mt-1 text-[9px] text-slate-400">TF: ostatnie dane zamknięte · MTF co 15 min</div>
+                {!compact && <div className="border-t border-sky-300/15 px-2.5 py-1.5 text-[9px] font-medium text-slate-400">Zamknięte świece · MTF co 15 min</div>}
               </div>
             );
           })() : null}
