@@ -2766,6 +2766,47 @@ export default function MarketScannerPage() {
   const [formationMode, setFormationMode] = React.useState<"V2" | "V3" | "V5">("V2");
   const [formationV5Settings, setFormationV5Settings] = React.useState<FormationV5Settings>({ ...DEFAULT_FORMATION_V5 });
   const [formationSettingsOpen, setFormationSettingsOpen] = React.useState(false);
+  const [formationV5Draft, setFormationV5Draft] = React.useState<FormationV5Settings>({ ...DEFAULT_FORMATION_V5 });
+  const [formationV5SaveError, setFormationV5SaveError] = React.useState("");
+  // Restore only the eight known boolean options. Missing/corrupt values keep their defaults.
+  // Never write on mount or on checkbox changes: only explicit Save commits the draft.
+  React.useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem("fxtrade:formations-v5:settings-v1");
+      if (!raw) return;
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const saved = parsed as Partial<Record<keyof FormationV5Settings, unknown>>;
+      const next: FormationV5Settings = { ...DEFAULT_FORMATION_V5 };
+      for (const key of Object.keys(DEFAULT_FORMATION_V5) as (keyof FormationV5Settings)[]) {
+        const value = saved[key];
+        if (typeof value === "boolean") next[key] = value;
+      }
+      setFormationV5Settings(next);
+      setFormationV5Draft({ ...next });
+    } catch { /* retain safe defaults */ }
+  }, []);
+  const toggleFormationV5Settings = () => {
+    if (formationSettingsOpen) {
+      setFormationSettingsOpen(false);
+      return;
+    }
+    setFormationV5Draft({ ...formationV5Settings });
+    setFormationV5SaveError("");
+    setFormationSettingsOpen(true);
+  };
+  const saveFormationV5Settings = () => {
+    const next = { ...formationV5Draft };
+    try {
+      window.localStorage.setItem("fxtrade:formations-v5:settings-v1", JSON.stringify(next));
+    } catch {
+      setFormationV5SaveError("Nie udało się zapisać ustawień w przeglądarce. Zmiany nie zostały zastosowane.");
+      return;
+    }
+    setFormationV5Settings(next);
+    setFormationV5SaveError("");
+    setFormationSettingsOpen(false);
+  };
   const formationV3Available = tf === "M1" || tf === "M5";
   const [oscillatorMenuOpen, setOscillatorMenuOpen] = React.useState(false);
   const [oscillatorMenuPosition, setOscillatorMenuPosition] = React.useState({ top: 90, left: 24 });
@@ -5149,7 +5190,7 @@ if (closedNow.length) {
                       <Shapes className="h-3.5 w-3.5" strokeWidth={2.2} /> FORMACJE
                     </button>
 <button data-fx-toolbar-gear="true" type="button" aria-label="Ustawienia Formacje V5" aria-expanded={formationSettingsOpen}
-                          title="Ustawienia Formacje V5" onClick={() => setFormationSettingsOpen(v => !v)}
+                          title="Ustawienia Formacje V5" onClick={toggleFormationV5Settings}
                           className={cn(FX_GEAR_BASE, formationSettingsOpen ? FX_GEAR_ON : FX_GEAR_OFF)}>
                           <GearIcon className="h-[18px] w-[18px]" />
                         </button>
@@ -5607,7 +5648,7 @@ if (closedNow.length) {
                             <span className="font-bold">FORMACJE V5 PRO TEST</span>
                             <button type="button" aria-label="Zamknij ustawienia formacji" onClick={() => setFormationSettingsOpen(false)}>✕</button>
                           </div>
-                          <p className="mb-2 text-xs text-slate-300">Ustawienia dotyczą trybu V5. Otwieranie panelu nie zmienia aktywnego trybu.</p>
+                          <p className="mb-2 text-xs text-slate-300">Ustawienia dotyczą trybu V5. Zmiany zostaną zastosowane po zapisaniu.</p>
                           {([
                             ["trend","Trend Continuation PRO (HH/HL, LL/LH)"],
                             ["reversal","Pin Bar Reversal PRO (Candles / HA)"],
@@ -5620,12 +5661,24 @@ if (closedNow.length) {
                           ] as const).map(([key,label]) => (
                             <label key={key} className="flex items-center justify-between gap-3 border-b border-white/10 py-2 text-sm">
                               {label}
-                              <input className="accent-sky-500" type="checkbox" checked={formationV5Settings[key]}
-                                onChange={e => setFormationV5Settings(v => ({...v, [key]:e.target.checked}))}/>
+                              <input className="accent-sky-500" type="checkbox" checked={formationV5Draft[key]}
+                                onChange={e => {
+                                  const checked = e.currentTarget.checked;
+                                  setFormationV5Draft(v => ({ ...v, [key]: checked }));
+                                  setFormationV5SaveError("");
+                                }}/>
                             </label>
                           ))}
                           <p className="mt-3 text-xs text-slate-300">Tylko zamknięte świece i cegły. Sygnały nie uruchamiają stref. Renko AUTO może przebudowywać historyczne cegły po zmianie Box Size.</p>
-                          <button type="button" className="mt-3 rounded border border-sky-400/40 px-3 py-1 text-xs" onClick={() => setFormationV5Settings({...DEFAULT_FORMATION_V5})}>Przywróć domyślne</button>
+                          {formationV5SaveError && (
+                            <p role="alert" className="mt-3 rounded-md border border-red-400/40 bg-red-500/10 px-2 py-1.5 text-xs text-red-200">{formationV5SaveError}</p>
+                          )}
+                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                            <button type="button" className="rounded border border-sky-400/40 px-3 py-1.5 text-xs hover:bg-sky-400/10"
+                              onClick={() => { setFormationV5Draft({ ...DEFAULT_FORMATION_V5 }); setFormationV5SaveError(""); }}>Przywróć domyślne</button>
+                            <button type="button" className="ml-auto rounded border border-emerald-400/50 bg-emerald-500/20 px-4 py-1.5 text-xs font-bold text-emerald-100 hover:bg-emerald-500/35"
+                              onClick={saveFormationV5Settings}>Zapisz</button>
+                          </div>
                         </div>
                       </div>, settingsPortalHost)}
 {oscillatorMenuOpen && settingsPortalHost && createPortal(
