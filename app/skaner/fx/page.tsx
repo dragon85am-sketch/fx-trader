@@ -2418,7 +2418,6 @@ const FX_GEAR_BASE = "inline-flex h-8 w-8 min-h-8 min-w-8 shrink-0 self-center i
 const FX_GEAR_ON = "!border-cyan-300/90 !bg-[#075b98] !text-cyan-100 shadow-[0_0_10px_rgba(0,210,255,.75),0_0_24px_rgba(0,150,255,.45)]";
 const FX_GEAR_OFF = "!border-sky-300/25 !bg-[#082447] !text-sky-200/80 hover:!border-cyan-400/60 hover:!text-cyan-100 hover:shadow-[0_0_12px_rgba(0,170,255,.25)]";
 
-type DirectionFilter = "BUY" | "SELL" | null;
 type MarketCategory = "ALL" | "FOREX" | "INDICES" | "CRYPTO" | "METALS" | "FAV";
 
 const MARKET_CATEGORY_LABELS: Array<{ key: Exclude<MarketCategory, "FAV">; label: string }> = [
@@ -2937,9 +2936,9 @@ export default function MarketScannerPage() {
   { tool: "BRUSH", icon: Brush, title: "Brush" },
   { tool: "LONG", icon: ArrowUpRight, title: "Long / BUY – pozycja długa" },
   { tool: "SHORT", icon: ArrowDownRight, title: "Short / SELL – pozycja krótka" },
+  { tool: "TEXT", icon: () => <span className="text-lg font-black leading-none" aria-hidden="true">T</span>, title: "Tekst – dodaj notatkę na wykresie" },
 ];
   const [search, setSearch] = React.useState("");
-  const [directionFilter, setDirectionFilter] = React.useState<DirectionFilter>(null);
   const [marketCategory, setMarketCategory] = React.useState<MarketCategory>("ALL");
   const [favorites, setFavorites] = React.useState<string[]>(() => {
     if (typeof window === "undefined") return [];
@@ -3499,23 +3498,12 @@ React.useEffect(() => {
       base = base.filter((r) => getMarketCategory(r.symbol) === marketCategory);
     }
 
-    // BUY / SELL pokazują wyłącznie setupy faktycznie gotowe w skanerze.
-    if (directionFilter) {
-      base = base.filter(
-        (r) =>
-          r.status === "READY" &&
-          r.confirmationSide === directionFilter &&
-          (r.confirmationCount ?? 0) === 4 &&
-          r.tradeActive && !!r.levels
-      );
-    }
-
     return [...base].sort((a, b) => {
       const aReady = a.status === "READY" ? 1 : 0;
       const bReady = b.status === "READY" ? 1 : 0;
       return bReady - aReady || b.liquidity - a.liquidity;
     });
-  }, [rows, search, directionFilter, marketCategory, favorites]);
+  }, [rows, search, marketCategory, favorites]);
 
   const beep = React.useCallback(() => {
     try {
@@ -4940,9 +4928,10 @@ if (closedNow.length) {
               ))}
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-1 gap-1.5">
               <button
                 type="button"
+                aria-pressed={marketCategory === "FAV"}
                 onClick={() => setMarketCategory((prev) => (prev === "FAV" ? "ALL" : "FAV"))}
                 className={cn(
                   "rounded-xl border px-2 py-2 text-[10px] font-extrabold transition xl:text-xs",
@@ -4951,31 +4940,7 @@ if (closedNow.length) {
                     : "border-sky-300/15 bg-[#0b315c]/75 text-sky-100/75 hover:border-amber-300/30 hover:text-amber-100"
                 )}
               >
-                ★ FAV <span className="opacity-60">({favorites.length})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setDirectionFilter((prev) => (prev === "BUY" ? null : "BUY"))}
-                className={cn(
-                  "rounded-xl border px-2 py-2 text-[10px] font-extrabold transition xl:text-xs",
-                  directionFilter === "BUY"
-                    ? "border-emerald-300/45 bg-emerald-500/20 text-emerald-100 shadow-[0_0_16px_rgba(16,185,129,.15)]"
-                    : "border-sky-300/15 bg-[#0b315c]/75 text-sky-100/75 hover:border-emerald-300/30 hover:text-emerald-100"
-                )}
-              >
-                BUY ↑
-              </button>
-              <button
-                type="button"
-                onClick={() => setDirectionFilter((prev) => (prev === "SELL" ? null : "SELL"))}
-                className={cn(
-                  "rounded-xl border px-2 py-2 text-[10px] font-extrabold transition xl:text-xs",
-                  directionFilter === "SELL"
-                    ? "border-red-300/45 bg-red-500/20 text-red-100 shadow-[0_0_16px_rgba(239,68,68,.15)]"
-                    : "border-sky-300/15 bg-[#0b315c]/75 text-sky-100/75 hover:border-red-300/30 hover:text-red-100"
-                )}
-              >
-                SELL ↓
+                ★ Ulubione <span className="opacity-60">({favorites.length})</span>
               </button>
             </div>
 
@@ -5936,6 +5901,8 @@ if (closedNow.length) {
       key={tool}
       type="button"
       title={title}
+      aria-label={title}
+      aria-pressed={activeDrawTool === tool}
       onClick={() => setActiveDrawTool(current => current === tool ? "SELECT" : tool)}
       className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg border transition sm:h-9 sm:w-9 xl:h-10 xl:w-10 xl:rounded-xl ${
         activeDrawTool === tool

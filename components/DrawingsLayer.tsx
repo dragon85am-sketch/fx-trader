@@ -22,7 +22,8 @@ export type DrawTool =
   | "BRUSH"
   | "PATH"
   | "LONG"
-  | "SHORT";
+  | "SHORT"
+  | "TEXT";
 
 type Point = { t: UTCTimestamp; p: number; logical?: number };
 
@@ -102,7 +103,19 @@ type PathObj = BaseObj & {
   points: Point[];
 };
 
-type AnyObj = HLineObj | VLineObj | TwoPointObj | PathObj | PositionObj;
+type TextObj = BaseObj & { type: "TEXT"; anchor: Point; text: string; fontSize: number };
+type TextEditorDraft = { id: string | null; anchor: Point; text: string; color: string; fontSize: number };
+type AnyObj = HLineObj | VLineObj | TwoPointObj | PathObj | PositionObj | TextObj;
+
+const TEXT_MAX_LENGTH = 240;
+const TEXT_SIZES = [12, 14, 16, 18, 20, 24] as const;
+const TEXT_COLORS = ["#e0f2fe", "#38bdf8", "#34d399", "#f87171", "#fbbf24", "#c4b5fd"] as const;
+function noteFontSize(size: number) {
+  return Number.isFinite(size) ? Math.min(24, Math.max(12, Math.round(size))) : 14;
+}
+function noteLines(text: string) {
+  return text.slice(0, TEXT_MAX_LENGTH).replace(/\r\n?/g, "\n").split("\n").slice(0, 5);
+}
 
 export type TradeLevelsCanvas = {
   side?: "BUY" | "SELL";
@@ -190,6 +203,8 @@ const [objs, setObjs] = React.useState<AnyObj[]>([]);
   React.useEffect(() => { previewRef.current = preview; }, [preview]);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [fiboEditorId, setFiboEditorId] = React.useState<string | null>(null);
+  const [textEditor, setTextEditor] = React.useState<TextEditorDraft | null>(null);
+  const [textError, setTextError] = React.useState("");
   const [fiboInputValues, setFiboInputValues] = React.useState<Record<string, string>>({});
   // First anchor can be completed by a second click or a drag-and-release.
   const fiboStartRef = React.useRef<{ point: Point; x: number; y: number } | null>(null);
@@ -508,6 +523,20 @@ React.useEffect(() => {
     [candleSeriesRef, marketTimeToX]
   );
 
+  const getTextLayout = React.useCallback((ctx: CanvasRenderingContext2D, o: TextObj) => {
+    const anchor = dataToPoint(o.anchor);
+    if (!anchor || !Number.isFinite(anchor.x) || !Number.isFinite(anchor.y) || typeof o.text !== "string") return null;
+    const size = noteFontSize(o.fontSize);
+    const lines = noteLines(o.text);
+    const font = `600 ${size}px Arial, sans-serif`;
+    const lineHeight = Math.ceil(size * 1.3);
+    ctx.save();
+    ctx.font = font;
+    const width = Math.max(8, ...lines.map(line => ctx.measureText(line).width));
+    ctx.restore();
+    return { x: anchor.x + 4, y: anchor.y - size / 2, width, height: lineHeight * lines.length, lines, font, lineHeight };
+  }, [dataToPoint]);
+
   function distance(
     a: { x: number; y: number },
     b: { x: number; y: number }
@@ -586,6 +615,14 @@ React.useEffect(() => {
     const hitObjs = objsRef.current;
     for (let i = hitObjs.length - 1; i >= 0; i--) {
       const o = hitObjs[i];
+
+      if (o.type === "TEXT") {
+        const ctx = canvasRef.current?.getContext("2d");
+        const box = o.visible && ctx ? getTextLayout(ctx, o) : null;
+        if (box && x >= box.x - 6 && x <= box.x + box.width + 6 &&
+          y >= box.y - 6 && y <= box.y + box.height + 6) return o.id;
+        continue;
+      }
 
       if (o.type === "HLINE") {
         const yy = candleSeriesRef.current?.priceToCoordinate(o.price);
@@ -683,6 +720,32 @@ React.useEffect(() => {
         : "rgba(59,130,246,0.10)";
       ctx.lineWidth = selected ? 3 : 2;
       ctx.setLineDash([]);
+
+      if (o.type === "TEXT") {
+        const box = getTextLayout(ctx, o);
+        if (box) {
+          ctx.font = box.font;
+          ctx.textBaseline = "top";
+          ctx.textAlign = "left";
+          ctx.lineJoin = "round";
+          ctx.strokeStyle = "rgba(5,15,28,0.95)";
+          ctx.lineWidth = 3;
+          ctx.fillStyle = /^#[0-9a-f]{6}$/i.test(o.color) ? o.color : TEXT_COLORS[0];
+          box.lines.forEach((line, i) => {
+            const y = box.y + i * box.lineHeight;
+            ctx.strokeText(line, box.x, y);
+            ctx.fillText(line, box.x, y);
+          });
+          if (selected) {
+            ctx.lineWidth = 1;
+            ctx.strokeStyle = "#60a5fa";
+            ctx.setLineDash([4, 3]);
+            ctx.strokeRect(box.x - 3, box.y - 3, box.width + 6, box.height + 6);
+          }
+        }
+        ctx.restore();
+        return;
+      }
 
       if (o.type === "HLINE") {
         const y = candleSeriesRef.current?.priceToCoordinate(o.price);
@@ -956,7 +1019,7 @@ if (o.type === "FIBO") {
 
       ctx.restore();
     },
-    [chartRef, candleSeriesRef, dataToPoint, marketTimeToX, fiboLevels]
+    [chartRef, candleSeriesRef, dataToPoint, marketTimeToX, fiboLevels, getTextLayout]
   );
 
   const drawTradeZones = React.useCallback((ctx: CanvasRenderingContext2D) => {
@@ -1257,6 +1320,7 @@ if (o.type === "FIBO") {
 
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (textEditor) return;
       const target = e.target;
       if (target instanceof HTMLElement && (target.isContentEditable || Boolean(target.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]')))) return;
       if (e.key === "Escape") {
@@ -1273,7 +1337,7 @@ if (o.type === "FIBO") {
         const next = objsRef.current.filter((x) => x.id !== selectedId);
         objsRef.current = next;
         setObjs(next);
-        if (removed?.type === "FIBO") {
+        if (removed?.type === "FIBO" || removed?.type === "TEXT") {
           try { localStorage.setItem(getStorageKey(symbol), JSON.stringify(next)); } catch {}
         }
         setFiboEditorId(null);
@@ -1284,7 +1348,7 @@ if (o.type === "FIBO") {
     window.addEventListener("keydown", onKey);
 
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedId, onDrawToolChange, symbol]);
+  }, [selectedId, onDrawToolChange, symbol, textEditor]);
 
   const addObj = (obj: AnyObj) => {
     const next = [...objsRef.current, obj];
@@ -1357,6 +1421,52 @@ if (o.type === "FIBO") {
     createdAt: Date.now(),
   });
 
+  const closeTextEditor = () => {
+    setTextEditor(null);
+    setTextError("");
+    if (activeDrawTool === "TEXT") onDrawToolChange?.("SELECT");
+  };
+
+  const commitTextObjects = (next: AnyObj[]) => {
+    if (!storageReadyRef.current) {
+      setTextError("Wczytywanie rysunków. Spróbuj ponownie.");
+      return false;
+    }
+    try {
+      localStorage.setItem(getStorageKey(symbol), JSON.stringify(next));
+    } catch {
+      setTextError("Nie udało się zapisać notatki w przeglądarce.");
+      return false;
+    }
+    objsRef.current = next;
+    setObjs(next);
+    return true;
+  };
+
+  const saveTextEditor = () => {
+    if (!textEditor) return;
+    const text = noteLines(textEditor.text.trim()).join("\n").trim();
+    if (!text) return;
+    const existing = textEditor.id ? objsRef.current.find(
+      (o): o is TextObj => o.id === textEditor.id && o.type === "TEXT"
+    ) : undefined;
+    if (textEditor.id && !existing) {
+      setTextError("Notatka nie jest już dostępna.");
+      return;
+    }
+    const note: TextObj = {
+      ...(existing ?? makeBase("TEXT")),
+      type: "TEXT", anchor: textEditor.anchor, text,
+      color: textEditor.color, fontSize: noteFontSize(textEditor.fontSize),
+    };
+    const next = existing
+      ? objsRef.current.map(o => o.id === existing.id ? note : o)
+      : [...objsRef.current, note];
+    if (!commitTextObjects(next)) return;
+    setSelectedId(note.id);
+    closeTextEditor();
+  };
+
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     // The drawing overlay owns this gesture; parent chart handlers must not pan.
     e.stopPropagation();
@@ -1367,6 +1477,16 @@ if (o.type === "FIBO") {
     const p = pointToData(x, y);
 
     if (!p) return;
+
+    if (activeDrawTool === "TEXT") {
+      if (!storageReadyRef.current) return;
+      onManualPanStart?.();
+      setSelectedId(null);
+      setFiboEditorId(null);
+      setTextError("");
+      setTextEditor({ id: null, anchor: p, text: "", color: TEXT_COLORS[0], fontSize: 14 });
+      return;
+    }
 
     isMouseDownRef.current = true;
 
@@ -1704,6 +1824,9 @@ if (o.type === "FIBO") {
               const projected = dataToPoint(pt);
               return projected ? pointToData(projected.x + dx, projected.y + dy) ?? pt : pt;
             };
+            if (startObj.type === "TEXT" && o.type === "TEXT") {
+              return { ...o, anchor: shiftPointStable(startObj.anchor) };
+            }
             if (startObj.type === "VLINE") {
               const x = marketTimeToX(startObj.t);
               const next = x == null ? null : pointToData(x + dx, localY);
@@ -1785,6 +1908,8 @@ if (o.type === "FIBO") {
 
   React.useEffect(() => {
     // Cancel an unfinished drawing when switching tools, including Escape.
+    setTextEditor(null);
+    setTextError("");
     setDraft(null);
     previewRef.current = null;
     setPreview(null);
@@ -1872,7 +1997,7 @@ if (o.type === "FIBO") {
       dragDirtyRef.current = false;
       // One React/storage commit after the drag is finished.
       setObjs([...objsRef.current]);
-      if (dragRef.current.startObj?.type === "FIBO") {
+      if (dragRef.current.startObj?.type === "FIBO" || dragRef.current.startObj?.type === "TEXT") {
         try { localStorage.setItem(getStorageKey(symbol), JSON.stringify(objsRef.current)); } catch {}
       }
     }
@@ -1981,6 +2106,70 @@ if (o.type === "FIBO") {
 
   return (
     <>
+      {textEditor && (
+        <div data-fx-drawing-canvas="true" data-fx-settings-scroll
+          className="absolute inset-0 z-[110] flex items-center justify-center bg-black/30 p-3 pointer-events-auto"
+          onPointerDown={e => e.stopPropagation()}
+          onMouseDown={e => e.stopPropagation()}
+          onMouseUp={e => e.stopPropagation()}
+          onDoubleClick={e => e.stopPropagation()}
+          onWheel={e => e.stopPropagation()}
+          onKeyDown={e => {
+            e.stopPropagation();
+            if (e.key === "Escape") { e.preventDefault(); closeTextEditor(); }
+            else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveTextEditor(); }
+          }}
+        >
+          <form role="dialog" aria-modal="true" aria-label="Notatka na wykresie"
+            className="w-full max-w-[360px] max-h-full overflow-y-auto rounded-2xl border border-sky-400/40 bg-[#0b2440] p-4 text-slate-100 shadow-2xl"
+            onSubmit={e => { e.preventDefault(); saveTextEditor(); }}
+          >
+            <div className="mb-3 flex items-center justify-between">
+              <strong className="text-sm">{textEditor.id ? "Edytuj notatkę" : "Dodaj tekst"}</strong>
+              <button type="button" aria-label="Zamknij" onClick={closeTextEditor} className="rounded px-2 py-1 text-slate-300 hover:bg-sky-900">✕</button>
+            </div>
+            <label className="block text-xs font-semibold text-sky-100" htmlFor="fx-chart-note">Tekst (maks. 5 wierszy)</label>
+            <textarea autoFocus id="fx-chart-note" value={textEditor.text} placeholder="np. SELL – retest oporu"
+              maxLength={TEXT_MAX_LENGTH} rows={3}
+              onChange={e => { const text = noteLines(e.target.value).join("\n"); setTextEditor(prev => prev ? { ...prev, text } : prev); }}
+              className="mt-1 w-full resize-y rounded-lg border border-sky-300/25 bg-[#071527] p-2 text-sm text-white outline-none focus:border-cyan-400"
+            />
+            <div className="mt-3 flex items-end justify-between gap-3">
+              <div>
+                <span className="text-xs font-semibold text-sky-100">Kolor</span>
+                <div className="mt-1 flex flex-wrap gap-1.5">
+                  {TEXT_COLORS.map(color => (
+                    <button key={color} type="button" aria-label={`Kolor ${color}`} aria-pressed={textEditor.color === color}
+                      onClick={() => setTextEditor(prev => prev ? { ...prev, color } : prev)}
+                      className={`h-6 w-6 rounded-full border ${textEditor.color === color ? "ring-2 ring-white ring-offset-2 ring-offset-[#0b2440]" : "border-white/20"}`}
+                      style={{ backgroundColor: color }} />
+                  ))}
+                </div>
+              </div>
+              <label className="flex flex-col gap-1 text-xs font-semibold text-sky-100">
+                Rozmiar
+                <select value={textEditor.fontSize} onChange={e => {
+                  const fontSize = Number(e.target.value);
+                  setTextEditor(prev => prev ? { ...prev, fontSize } : prev);
+                }} className="rounded-lg border border-sky-300/25 bg-[#071527] px-2 py-1.5 text-sm text-white">
+                  {TEXT_SIZES.map(size => <option key={size} value={size}>{size} px</option>)}
+                </select>
+              </label>
+            </div>
+            {textError && <p role="alert" className="mt-2 text-xs text-red-300">{textError}</p>}
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+              {textEditor.id && <button type="button" className="mr-auto rounded-lg px-2 py-2 text-xs text-red-300 hover:bg-red-950"
+                onClick={() => {
+                  if (!commitTextObjects(objsRef.current.filter(o => o.id !== textEditor.id))) return;
+                  setSelectedId(null);
+                  closeTextEditor();
+                }}>Usuń</button>}
+              <button type="button" onClick={closeTextEditor} className="rounded-lg border border-sky-300/25 px-3 py-2 text-xs font-semibold">Anuluj</button>
+              <button type="submit" disabled={!textEditor.text.trim()} className="rounded-lg bg-sky-600 px-4 py-2 text-xs font-bold text-white hover:bg-sky-500 disabled:opacity-40">Zapisz</button>
+            </div>
+          </form>
+        </div>
+      )}
       {selectedFibo && !editorOpen && activeDrawTool === "SELECT" && (
         <button type="button" data-fx-drawing-canvas="true"
           className="absolute left-3 top-3 z-[100] rounded-lg border border-sky-400/40 bg-[#07111f] px-3 py-1.5 text-xs font-bold text-white"
@@ -2262,9 +2451,15 @@ if (o.type === "FIBO") {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left, y = e.clientY - rect.top;
     const id = findHitHandle(x, y)?.id ?? findHitObject(x, y);
-    if (id && objsRef.current.some((o) => o.id === id && o.type === "FIBO")) {
+    const hit = objsRef.current.find(o => o.id === id);
+    if (hit?.type === "FIBO") {
       e.stopPropagation();
-      openFiboEditor(id);
+      openFiboEditor(hit.id);
+    } else if (hit?.type === "TEXT") {
+      e.stopPropagation();
+      setSelectedId(hit.id);
+      setTextError("");
+      setTextEditor({ id: hit.id, anchor: hit.anchor, text: hit.text, color: hit.color, fontSize: noteFontSize(hit.fontSize) });
     }
   }}
   onMouseLeave={(e) => { e.stopPropagation();
