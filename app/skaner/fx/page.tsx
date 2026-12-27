@@ -4973,9 +4973,9 @@ if (closedNow.length) {
                     <h2 className="text-base font-extrabold tracking-tight text-white sm:text-lg xl:text-xl">{selected.symbol}</h2>
                   </div>
 
-                  <div className="fx-indicator-toolbar flex w-full min-w-0 items-center gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:flex-wrap sm:overflow-visible sm:gap-1.5 lg:gap-2 xl:flex-nowrap xl:overflow-x-auto">
-                    {TIMEFRAMES.map((t) => (
-                      <button
+                  <div className="fx-indicator-toolbar flex w-full min-w-0 flex-wrap items-center overflow-visible">
+{TIMEFRAMES.map((t) => (
+                      <button data-fx-toolbar-control="true" aria-pressed={tf === t}
                         key={t}
                         onClick={() => setTf(t)}
                         className={cn(
@@ -4989,8 +4989,16 @@ if (closedNow.length) {
                         {t}
                       </button>
                     ))}
-
-                    <button aria-pressed={emaState.some((cfg) => cfg.enabled)}
+<div data-fx-toolbar-poc="true" className="hidden max-w-full shrink-0 overflow-x-auto lg:block">
+                      <PocMiniScanner
+                        compact
+                        state={pocScanner}
+                        confirmationCount={displayConfirmationCount}
+                        confirmationSide={displayConfirmationSide}
+                        liquidity={selected.liquidity}
+                      /></div>
+                    <div data-fx-indicator="ema" className="fx-indicator-group" >
+<button data-fx-toolbar-control="true" aria-pressed={emaState.some((cfg) => cfg.enabled)}
                       type="button"
               onClick={() => {
   setEmaState((prev) => {
@@ -5009,8 +5017,8 @@ if (closedNow.length) {
                     >
                       <Activity className="h-3.5 w-3.5" strokeWidth={2.2} /> EMA
                     </button>
-                    <button
-  type="button"
+<button data-fx-toolbar-gear="true"
+  type="button" title="Ustawienia EMA" aria-label="Ustawienia EMA" aria-expanded={emaPanelOpen}
   onClick={(e) => {
   e.stopPropagation();
   setEmaPanelOpen((v) => !v);
@@ -5019,13 +5027,170 @@ if (closedNow.length) {
 >
   <GearIcon />
 </button>
-<button type="button" aria-pressed={ribbonEnabled} onClick={() => setRibbonEnabled(v => !v)}
+                    </div>
+                    <div data-fx-indicator="ribbon" className="fx-indicator-group" >
+<button data-fx-toolbar-control="true" type="button" aria-pressed={ribbonEnabled} onClick={() => setRibbonEnabled(v => !v)}
   title="FX TRADE Trend Ribbon PRO"
   className={cn("shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold sm:text-sm",ribbonEnabled?FX_GLOW_ON:FX_GLOW_OFF)}>
   <Waves className="h-3.5 w-3.5"/> RIBBON
 </button>
-<button type="button" aria-label="Ustawienia Trend Ribbon" aria-expanded={ribbonPanelOpen}
+<button data-fx-toolbar-gear="true" type="button" title="Ustawienia Trend Ribbon" aria-label="Ustawienia Trend Ribbon" aria-expanded={ribbonPanelOpen}
   onClick={() => setRibbonPanelOpen(v => !v)} className={cn(FX_GEAR_BASE,ribbonPanelOpen?FX_GEAR_ON:FX_GEAR_OFF)}><GearIcon/></button>
+                    </div>
+                    <div data-fx-indicator="bb" className="fx-indicator-group" ref={bbPanelWrapRef}>
+<button data-fx-toolbar-control="true" aria-pressed={bbState.enabled}
+    type="button"
+    onClick={() => setBbState((p) => ({ ...p, enabled: !p.enabled }))}
+    className={cn(
+      "shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold transition sm:ml-1 sm:gap-2 sm:px-3 sm:py-1 sm:text-sm",
+      bbState.enabled ? FX_GLOW_ON : FX_GLOW_OFF
+    )}
+  >
+    <Activity className="h-3.5 w-3.5" strokeWidth={2.2} /> BB
+  </button>
+<button data-fx-toolbar-gear="true"
+    type="button"
+    title="Ustawienia Bollinger Bands"
+    aria-label="Ustawienia Bollinger Bands"
+    aria-expanded={bbPanelOpen}
+    onClick={(e) => {
+      e.stopPropagation();
+      setBbPanelOpen((v) => !v);
+    }}
+    className={cn(FX_GEAR_BASE, bbPanelOpen ? FX_GEAR_ON : FX_GEAR_OFF)}
+  >
+    <GearIcon />
+  </button>
+                    </div>
+                    <div data-fx-indicator="renko" className="fx-indicator-group" >
+<button data-fx-toolbar-control="true" aria-pressed={renko}
+                      type="button"
+                      onClick={() => {
+                        setRenko((v) => {
+                          const next = !v;
+                          if (next) setHeikinAshi(false);
+                          return next;
+                        });
+                      }}
+                      className={cn(
+                        "shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold transition sm:ml-1 sm:gap-2 sm:px-3 sm:py-1 sm:text-sm",
+                        renko ? FX_GLOW_ON : FX_GLOW_OFF
+                      )}
+                    >
+                      <BarChart3 className="h-3.5 w-3.5" strokeWidth={2.2} /> RENKO
+                    </button>
+<button data-fx-toolbar-gear="true"
+                      type="button" aria-label="Ustawienia Renko" aria-expanded={renkoPanelOpen}
+                      onClick={() => {
+                        setRenkoDraftMode(renkoBoxSize > 0 ? "MANUAL" : "AUTO");
+                        setRenkoDraftBoxSize(renkoBoxSize > 0 ? renkoBoxSize : 0);
+                        setRenkoDraftSource(renkoSource);
+                        setRenkoDraftPmoFilter(renkoPmoFilter);
+                        setRenkoPanelOpen(true);
+                      }}
+                      title="Ustawienia Renko"
+                      className={cn(FX_GEAR_BASE, renkoPanelOpen ? FX_GEAR_ON : FX_GEAR_OFF)}
+                    >
+                      <GearIcon className="h-[18px] w-[18px]" />
+                    </button>
+                    </div>
+                    <div data-fx-indicator="supertrend" className="fx-indicator-group" >
+<button data-fx-toolbar-control="true" aria-pressed={supertrendEnabled}
+                      type="button"
+                      onClick={() => setSupertrendEnabled((v) => !v)}
+                      title={
+                        supertrendEnabled ? FX_GLOW_ON : FX_GLOW_OFF
+                      }
+                      className={cn(
+                        "shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold transition sm:ml-1 sm:gap-2 sm:px-3 sm:py-1 sm:text-sm",
+                        supertrendEnabled ? FX_GLOW_ON : FX_GLOW_OFF
+                      )}
+                    >
+                      <Activity className="h-3.5 w-3.5" strokeWidth={2.2} /> SUPERTREND
+                    </button>
+<button data-fx-toolbar-gear="true"
+                      type="button" aria-label="Ustawienia SuperTrend" aria-expanded={supertrendPanelOpen}
+                      onClick={() => {
+                        setSupertrendDraft({ ...supertrendSettings });
+                        setSupertrendPanelOpen(true);
+                      }}
+                      title="Ustawienia SuperTrend"
+                      className={cn(FX_GEAR_BASE, supertrendPanelOpen ? FX_GEAR_ON : FX_GEAR_OFF)}
+                    >
+                      <GearIcon className="h-[18px] w-[18px]" />
+                    </button>
+                    </div>
+<button data-fx-toolbar-control="true" aria-pressed={heikinAshi}
+                      type="button"
+                      onClick={() => {
+                        setHeikinAshi((v) => {
+                          const next = !v;
+                          if (next) setRenko(false);
+                          return next;
+                        });
+                      }}
+                      className={cn(
+                        "shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold transition sm:ml-1 sm:gap-2 sm:px-3 sm:py-1 sm:text-sm",
+                        heikinAshi ? FX_GLOW_ON : FX_GLOW_OFF
+                      )}
+                    >
+                      <CandlestickChart className="h-3.5 w-3.5" strokeWidth={2.2} /> HA
+                    </button>
+                    <div data-fx-indicator="formations" className="fx-indicator-group" >
+<button data-fx-toolbar-control="true" aria-pressed={patternsEnabled}
+                      type="button"
+                      onClick={() => setPatternsEnabled((v) => !v)}
+                      title={patternsEnabled ? FX_GLOW_ON : FX_GLOW_OFF}
+                      className={cn(
+                        "shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold transition sm:ml-1 sm:gap-2 sm:px-3 sm:py-1 sm:text-sm",
+                        patternsEnabled ? FX_GLOW_ON : FX_GLOW_OFF
+                      )}
+                    >
+                      <Shapes className="h-3.5 w-3.5" strokeWidth={2.2} /> FORMACJE
+                    </button>
+<button data-fx-toolbar-gear="true" type="button" aria-label="Ustawienia Formacje V5" aria-expanded={formationSettingsOpen}
+                          title="Ustawienia Formacje V5" onClick={() => setFormationSettingsOpen(v => !v)}
+                          className={cn(FX_GEAR_BASE, formationSettingsOpen ? FX_GEAR_ON : FX_GEAR_OFF)}>
+                          <GearIcon className="h-[18px] w-[18px]" />
+                        </button>
+{patternsEnabled && (
+<select aria-label="Tryb formacji" title="Tryb formacji" value={!formationV3Available && formationMode === "V3" ? "V2" : formationMode}
+                          onChange={e => setFormationMode(e.target.value as "V2" | "V3" | "V5")}
+                          className="shrink-0 rounded-full border border-sky-400/40 bg-[#0d192e] px-2 py-1.5 text-xs font-bold text-sky-100">
+                          <option value="V2">V2</option>
+                          {formationV3Available && <option value="V3">V3 TEST</option>}
+                          <option value="V5">V5 PRO TEST</option>
+                        </select>
+)}
+                    </div>
+                    <div data-fx-indicator="oscillators" className="fx-indicator-group" >
+<button data-fx-toolbar-control="true" type="button" aria-expanded={oscillatorMenuOpen} onClick={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const menuWidth = Math.min(420, window.innerWidth - 24);
+                          setOscillatorMenuPosition({
+                            top: Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 420)),
+                            left: Math.max(12, Math.min(rect.left, window.innerWidth - menuWidth - 12)),
+                          });
+                          setOscillatorMenuOpen(v => !v);
+                        }}
+                        className={cn("inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[10px] font-bold sm:text-sm", oscillatorMenuOpen || activeOscillators.length ? FX_GLOW_ON : FX_GLOW_OFF)}>
+                        <Activity className="h-3.5 w-3.5"/> OSCYLATORY {activeOscillators.length ? `(${activeOscillators.length})` : ""} ▾
+                      </button>
+<button data-fx-toolbar-gear="true" type="button" title="Zarządzaj oscylatorami" aria-label="Ustawienia oscylatorów"
+  aria-expanded={oscillatorMenuOpen}
+  onClick={(e) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menuWidth = Math.min(420, window.innerWidth - 24);
+    setOscillatorMenuPosition({
+      top: Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 420)),
+      left: Math.max(12, Math.min(rect.left, window.innerWidth - menuWidth - 12)),
+    });
+    setOscillatorTab(activeOscillators.length ? "active" : "all");
+    setOscillatorMenuOpen(v => !v);
+  }}
+  className={cn(FX_GEAR_BASE, oscillatorMenuOpen ? FX_GEAR_ON : FX_GEAR_OFF)}><GearIcon /></button>
+                    </div>
+                  </div>
 {ribbonPanelOpen && settingsPortalHost ? createPortal(
   <div className="fixed inset-0 z-[11000] flex items-center justify-center bg-[#020b1b]/75 p-3 backdrop-blur-sm" onMouseDown={() => setRibbonPanelOpen(false)}>
     <div data-fx-settings-scroll role="dialog" aria-modal="true" aria-label="FX TRADE Trend Ribbon PRO" className="max-h-[92dvh] w-full max-w-[500px] overflow-y-auto overscroll-contain rounded-2xl border border-cyan-400/40 bg-[#0b2440] p-4 text-slate-100 shadow-2xl" onMouseDown={e=>e.stopPropagation()}>
@@ -5238,33 +5403,7 @@ if (closedNow.length) {
     </div>
   </div>, settingsPortalHost
 ) : null}
-<div className="relative flex items-center gap-1" ref={bbPanelWrapRef}>
-  <button aria-pressed={bbState.enabled}
-    type="button"
-    onClick={() => setBbState((p) => ({ ...p, enabled: !p.enabled }))}
-    className={cn(
-      "shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold transition sm:ml-1 sm:gap-2 sm:px-3 sm:py-1 sm:text-sm",
-      bbState.enabled ? FX_GLOW_ON : FX_GLOW_OFF
-    )}
-  >
-    <Activity className="h-3.5 w-3.5" strokeWidth={2.2} /> BB
-  </button>
-
-  <button
-    type="button"
-    title="Ustawienia Bollinger Bands"
-    aria-label="Ustawienia Bollinger Bands"
-    aria-expanded={bbPanelOpen}
-    onClick={(e) => {
-      e.stopPropagation();
-      setBbPanelOpen((v) => !v);
-    }}
-    className={cn(FX_GEAR_BASE, bbPanelOpen ? FX_GEAR_ON : FX_GEAR_OFF)}
-  >
-    <GearIcon />
-  </button>
-
-  {bbPanelOpen && settingsPortalHost ? createPortal(
+{bbPanelOpen && settingsPortalHost ? createPortal(
   <div
     data-fx-settings-scroll
     className="fixed right-3 top-20 z-[999999] max-h-[calc(100dvh-6rem)] w-[calc(100vw-1.5rem)] max-w-[420px] overflow-y-auto overscroll-contain rounded-3xl border border-sky-300/20 bg-[linear-gradient(180deg,#10477f_0%,#0b315c_48%,#082749_100%)] p-5 shadow-[0_24px_60px_rgba(0,0,0,.45),0_0_28px_rgba(14,165,233,.12)] sm:right-5 sm:top-24"
@@ -5459,84 +5598,7 @@ if (closedNow.length) {
   </div>,
   settingsPortalHost
 ) : null}
-</div>
-                    <button aria-pressed={heikinAshi}
-                      type="button"
-                      onClick={() => {
-                        setHeikinAshi((v) => {
-                          const next = !v;
-                          if (next) setRenko(false);
-                          return next;
-                        });
-                      }}
-                      className={cn(
-                        "shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold transition sm:ml-1 sm:gap-2 sm:px-3 sm:py-1 sm:text-sm",
-                        heikinAshi ? FX_GLOW_ON : FX_GLOW_OFF
-                      )}
-                    >
-                      <CandlestickChart className="h-3.5 w-3.5" strokeWidth={2.2} /> HA
-                    </button>
-
-                    <button aria-pressed={renko}
-                      type="button"
-                      onClick={() => {
-                        setRenko((v) => {
-                          const next = !v;
-                          if (next) setHeikinAshi(false);
-                          return next;
-                        });
-                      }}
-                      className={cn(
-                        "shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold transition sm:ml-1 sm:gap-2 sm:px-3 sm:py-1 sm:text-sm",
-                        renko ? FX_GLOW_ON : FX_GLOW_OFF
-                      )}
-                    >
-                      <BarChart3 className="h-3.5 w-3.5" strokeWidth={2.2} /> RENKO
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRenkoDraftMode(renkoBoxSize > 0 ? "MANUAL" : "AUTO");
-                        setRenkoDraftBoxSize(renkoBoxSize > 0 ? renkoBoxSize : 0);
-                        setRenkoDraftSource(renkoSource);
-                        setRenkoDraftPmoFilter(renkoPmoFilter);
-                        setRenkoPanelOpen(true);
-                      }}
-                      title="Ustawienia Renko"
-                      className={cn(FX_GEAR_BASE, renkoPanelOpen ? FX_GEAR_ON : FX_GEAR_OFF)}
-                    >
-                      <GearIcon className="h-[18px] w-[18px]" />
-                    </button>
-
-                    <button aria-pressed={patternsEnabled}
-                      type="button"
-                      onClick={() => setPatternsEnabled((v) => !v)}
-                      title={patternsEnabled ? FX_GLOW_ON : FX_GLOW_OFF}
-                      className={cn(
-                        "shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold transition sm:ml-1 sm:gap-2 sm:px-3 sm:py-1 sm:text-sm",
-                        patternsEnabled ? FX_GLOW_ON : FX_GLOW_OFF
-                      )}
-                    >
-                      <Shapes className="h-3.5 w-3.5" strokeWidth={2.2} /> FORMACJE
-                    </button>
-                    {patternsEnabled && (
-                      <>
-                        <select aria-label="Tryb formacji" title="Tryb formacji" value={!formationV3Available && formationMode === "V3" ? "V2" : formationMode}
-                          onChange={e => setFormationMode(e.target.value as "V2" | "V3" | "V5")}
-                          className="shrink-0 rounded-full border border-sky-400/40 bg-[#0d192e] px-2 py-1.5 text-xs font-bold text-sky-100">
-                          <option value="V2">V2</option>
-                          {formationV3Available && <option value="V3">V3 TEST</option>}
-                          <option value="V5">V5 PRO TEST</option>
-                        </select>
-                        <button type="button" aria-label="Ustawienia Formacje V5" aria-expanded={formationSettingsOpen}
-                          title="Ustawienia Formacje V5" onClick={() => { setFormationMode("V5"); setFormationSettingsOpen(v => !v); }}
-                          className={cn(FX_GEAR_BASE, formationSettingsOpen ? FX_GEAR_ON : FX_GEAR_OFF)}>
-                          <GearIcon className="h-[18px] w-[18px]" />
-                        </button>
-                      </>
-                    )}
-                    {formationSettingsOpen && settingsPortalHost && createPortal(
+{formationSettingsOpen && settingsPortalHost && createPortal(
                       <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4" onClick={() => setFormationSettingsOpen(false)}>
                         <div role="dialog" aria-modal="true" aria-label="Formacje V5 PRO" data-fx-settings-scroll
                           className="max-h-[calc(100dvh-32px)] w-full max-w-[400px] overflow-y-auto rounded-2xl border border-sky-400/40 bg-[#17243d] p-4 text-white shadow-xl"
@@ -5545,6 +5607,7 @@ if (closedNow.length) {
                             <span className="font-bold">FORMACJE V5 PRO TEST</span>
                             <button type="button" aria-label="Zamknij ustawienia formacji" onClick={() => setFormationSettingsOpen(false)}>✕</button>
                           </div>
+                          <p className="mb-2 text-xs text-slate-300">Ustawienia dotyczą trybu V5. Otwieranie panelu nie zmienia aktywnego trybu.</p>
                           {([
                             ["trend","Trend Continuation PRO (HH/HL, LL/LH)"],
                             ["reversal","Pin Bar Reversal PRO (Candles / HA)"],
@@ -5565,22 +5628,7 @@ if (closedNow.length) {
                           <button type="button" className="mt-3 rounded border border-sky-400/40 px-3 py-1 text-xs" onClick={() => setFormationV5Settings({...DEFAULT_FORMATION_V5})}>Przywróć domyślne</button>
                         </div>
                       </div>, settingsPortalHost)}
-
-
-                    <div className="relative shrink-0">
-                      <button type="button" aria-expanded={oscillatorMenuOpen} onClick={(e) => {
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          const menuWidth = Math.min(420, window.innerWidth - 24);
-                          setOscillatorMenuPosition({
-                            top: Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 420)),
-                            left: Math.max(12, Math.min(rect.left, window.innerWidth - menuWidth - 12)),
-                          });
-                          setOscillatorMenuOpen(v => !v);
-                        }}
-                        className={cn("inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[10px] font-bold sm:text-sm", oscillatorMenuOpen || activeOscillators.length ? FX_GLOW_ON : FX_GLOW_OFF)}>
-                        <Activity className="h-3.5 w-3.5"/> OSCYLATORY {activeOscillators.length ? `(${activeOscillators.length})` : ""} ▾
-                      </button>
-                      {oscillatorMenuOpen && settingsPortalHost && createPortal(
+{oscillatorMenuOpen && settingsPortalHost && createPortal(
                         <>
                         <div className="fixed inset-0 z-[9998]" onClick={() => setOscillatorMenuOpen(false)} aria-hidden="true" />
                         <div data-fx-settings-scroll role="dialog" aria-label="Wybór oscylatorów" className="fixed z-[9999] w-[min(420px,calc(100vw-24px))] max-h-[calc(100dvh-24px)] overflow-y-auto overscroll-contain rounded-2xl border border-sky-400/40 bg-[#17243d] p-3 text-white shadow-[0_24px_65px_rgba(0,0,0,.7)]" style={{ top: oscillatorMenuPosition.top, left: oscillatorMenuPosition.left }} onClick={e => e.stopPropagation()}>
@@ -5595,128 +5643,58 @@ if (closedNow.length) {
                         <button type="button" onClick={() => setActiveOscillators([])} className="mt-3 w-full py-1 text-center text-sm text-red-400 hover:text-red-300">Usuń wszystkie ({activeOscillators.length})</button>
                       </div>
                         </>, settingsPortalHost)}
-                    </div>
-
-                    <button aria-pressed={supertrendEnabled}
-                      type="button"
-                      onClick={() => setSupertrendEnabled((v) => !v)}
-                      title={
-                        supertrendEnabled ? FX_GLOW_ON : FX_GLOW_OFF
-                      }
-                      className={cn(
-                        "shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold transition sm:ml-1 sm:gap-2 sm:px-3 sm:py-1 sm:text-sm",
-                        supertrendEnabled ? FX_GLOW_ON : FX_GLOW_OFF
-                      )}
-                    >
-                      <Activity className="h-3.5 w-3.5" strokeWidth={2.2} /> SUPERTREND
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSupertrendDraft({ ...supertrendSettings });
-                        setSupertrendPanelOpen(true);
-                      }}
-                      title="Ustawienia SuperTrend"
-                      className={cn(FX_GEAR_BASE, supertrendPanelOpen ? FX_GEAR_ON : FX_GEAR_OFF)}
-                    >
-                      <GearIcon className="h-[18px] w-[18px]" />
-                    </button>
-
-                    <div className="ml-2 hidden min-w-[560px] flex-1 lg:block xl:ml-4">
-                      <PocMiniScanner
-                        compact
-                        state={pocScanner}
-                        confirmationCount={displayConfirmationCount}
-                        confirmationSide={displayConfirmationSide}
-                        liquidity={selected.liquidity}
-                      />
-                    </div>
-
-                  </div>
-
 
                   <style jsx>{`
-
-
-
-
-
-
-
-
-
-
-
-                    /* FX TRADE PRO: redesigned indicator controls, no logic changes */
-                    .fx-indicator-toolbar > :nth-child(8) { order: 1; }
-                    .fx-indicator-toolbar > :nth-child(9) { order: 2; }
-                    .fx-indicator-toolbar > :nth-child(10) { order: 3; }
-                    .fx-indicator-toolbar > :nth-child(12) { order: 4; }
-                    .fx-indicator-toolbar > :nth-child(13) { order: 5; }
-                    .fx-indicator-toolbar > :nth-child(15) { order: 6; }
-                    .fx-indicator-toolbar > :nth-child(16) { order: 7; }
-                    .fx-indicator-toolbar > :nth-child(11) { order: 8; }
-                    .fx-indicator-toolbar > :nth-child(14) { order: 9; }
-                    .fx-indicator-toolbar > :nth-child(17) { order: 10; }
-                    .fx-indicator-toolbar { gap: 7px; padding: 5px 2px 12px; align-items: center; }
-                    .fx-indicator-toolbar > button,
-                    .fx-indicator-toolbar > div[ref] > button,
-                    .fx-indicator-toolbar > div.relative > button {
-                      position: relative;
-                      min-height: 35px;
+                    /* Stable indicator groups. Never style or order by positional child index. */
+                    .fx-indicator-toolbar {
+                      display: flex; flex-wrap: wrap; align-items: center;
+                      gap: 7px; padding: 5px 2px 12px;
+                    }
+                    .fx-indicator-group {
+                      display: inline-flex; flex: 0 0 auto; align-items: center;
+                      flex-wrap: nowrap; gap: 4px; white-space: nowrap;
+                    }
+                    .fx-indicator-toolbar [data-fx-toolbar-control],
+                    .fx-indicator-toolbar [data-fx-toolbar-gear] {
+                      position: relative; flex-shrink: 0;
+                      height: 35px; min-height: 35px; margin: 0;
                       border-radius: 10px;
                       border: 1px solid rgba(85,174,246,.28);
                       background: linear-gradient(160deg,#164674 0%,#0b294d 58%,#071b36 100%);
-                      color: #c7e6ff;
-                      font-size: 11px;
-                      font-weight: 800;
-                      letter-spacing: .025em;
+                      color: #c7e6ff; font-size: 11px; font-weight: 800;
+                      letter-spacing: .025em; white-space: nowrap;
                       box-shadow: inset 0 1px 0 rgba(200,235,255,.10),0 3px 10px rgba(0,7,28,.23);
                       transition: border-color .16s ease,box-shadow .16s ease,transform .16s ease,background .16s ease;
                     }
-                    .fx-indicator-toolbar > button:hover,
-                    .fx-indicator-toolbar > div.relative > button:hover {
-                      border-color: rgba(91,209,255,.85);
-                      background: linear-gradient(155deg,#2068a8,#103b71 55%,#0a284e);
-                      color: #fff;
+                    .fx-indicator-toolbar [data-fx-toolbar-control]:hover,
+                    .fx-indicator-toolbar [data-fx-toolbar-gear]:hover {
+                      border-color: rgba(91,209,255,.85); color: #fff;
                       box-shadow: 0 0 16px rgba(15,166,255,.25),inset 0 1px 0 rgba(255,255,255,.16);
-                      transform: translateY(-1px);
                     }
-                    .fx-indicator-toolbar > button[class*="bg-sky-500"],
-                    .fx-indicator-toolbar > button[class*="bg-emerald-500"],
-                    .fx-indicator-toolbar > button[class*="bg-amber-500"],
-                    .fx-indicator-toolbar > button[class*="bg-yellow-400"],
-                    .fx-indicator-toolbar > button[class*="bg-violet-500"],
-                    .fx-indicator-toolbar > button[class*="bg-[linear-gradient"] {
+                    .fx-indicator-toolbar [data-fx-toolbar-control][aria-pressed="true"] {
                       border-color: rgba(76,211,255,.90);
-                      background: linear-gradient(135deg,#167ec9,#174eac 70%,#0c397c);
-                      color: white;
                       box-shadow: 0 0 18px rgba(0,158,255,.32),inset 0 1px 0 rgba(255,255,255,.20);
                     }
-                    .fx-indicator-toolbar > button:nth-child(9),
-                    .fx-indicator-toolbar > button:nth-child(13),
-                    .fx-indicator-toolbar > button:nth-child(17),
-                    .fx-indicator-toolbar > div.relative > button:nth-child(2) {
-                      min-width: 34px;
-                      width: 34px;
-                      padding: 0;
-                      display: inline-grid;
-                      place-items: center;
-                      border-radius: 10px;
-                      color: #7bd5ff;
-                      background: linear-gradient(145deg,#164a77,#092442);
+                    .fx-indicator-toolbar > button[aria-pressed="true"] {
+                      background: linear-gradient(135deg,#167ec9,#174eac 70%,#0c397c); color: white;
                     }
-                    .fx-indicator-toolbar > button:nth-child(8),
-                    .fx-indicator-toolbar > button:nth-child(12),
-                    .fx-indicator-toolbar > button:nth-child(16) { padding-inline: 13px; }
-                    .fx-indicator-toolbar > div.relative { gap: 6px; }
+                    .fx-indicator-toolbar [data-fx-toolbar-gear] {
+                      width: 35px; min-width: 35px; padding: 0;
+                      display: inline-flex; align-items: center; justify-content: center;
+                      color: #7bd5ff; background: linear-gradient(145deg,#164a77,#092442);
+                    }
+                    .fx-indicator-toolbar [data-fx-toolbar-control]:focus-visible,
+                    .fx-indicator-toolbar [data-fx-toolbar-gear]:focus-visible {
+                      outline: 2px solid #67e8f9; outline-offset: 2px;
+                    }
                     @media (max-width: 640px) {
                       .fx-indicator-toolbar { gap: 5px; }
-                      .fx-indicator-toolbar > button { min-height: 32px; font-size: 10px; }
+                      .fx-indicator-toolbar [data-fx-toolbar-control],
+                      .fx-indicator-toolbar [data-fx-toolbar-gear] { height: 32px; min-height: 32px; font-size: 10px; }
+                      .fx-indicator-toolbar [data-fx-toolbar-gear] { width: 32px; min-width: 32px; }
                     }
-
                   `}</style>
+
                   {targetsPanelOpen && settingsPortalHost
                     ? createPortal(
                         <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/60 p-4" onMouseDown={() => setTargetsPanelOpen(false)}>
