@@ -3,6 +3,7 @@
 // FX TRADE VANTAGE-SMOOTH V5.1: stable viewport/RENKO + low-latency interaction.
 
 import React from "react";
+import { DEFAULT_RIBBON, RIBBON_TFS, RIBBON_SECONDS, computeTrendRibbon, projectTrendRibbon, normalizeRibbonSettings, type RibbonSettings, type RibbonBar, type RibbonResult, type RibbonMarker, type RibbonDisplayBar, type RibbonTf } from "../lib/fx-scanner/trend-ribbon";
 import { DEFAULT_FORMATION_V5, detectFormationV5, projectV5Renko, type FormationV5Settings, type FormationV5Signal } from "../lib/fx-scanner/formations-v5";
 import { chartSyncKey, type OscillatorChartSnapshot, type SyncCandle } from "./oscillator-chart-sync";
 import DrawingsLayer, { type DrawTool, type TradeZoneCanvasSpec } from "./DrawingsLayer";
@@ -116,6 +117,9 @@ type Props = {
   supertrendDownBackground?: boolean;
   supertrendUpColor?: string;
   supertrendDownColor?: string;
+  ribbonEnabled?: boolean;
+  ribbonSettings?: Readonly<RibbonSettings>;
+  ribbonMtf?: Partial<Record<RibbonTf, readonly RibbonBar[]>>;
   patternsEnabled?: boolean;
   formationMode?: "V2" | "V3" | "V5";
   formationV5Settings?: Readonly<FormationV5Settings>;
@@ -1505,6 +1509,9 @@ supertrendUpBackground = true,
 supertrendDownBackground = true,
 supertrendUpColor = "#22c55e",
 supertrendDownColor = "#ef4444",
+ribbonEnabled = false,
+ribbonSettings = DEFAULT_RIBBON,
+ribbonMtf,
 patternsEnabled = false,
 formationMode = "V2",
 formationV5Settings = DEFAULT_FORMATION_V5,
@@ -1575,6 +1582,7 @@ externalCrosshairTime,
     return [
       candleSeriesRef.current,
       ...Array.from(emaSeriesMapRef.current.values()),
+      ...Array.from(ribbonSeriesRef.current.values()),
       bbSeriesRef.current.upper, bbSeriesRef.current.basis, bbSeriesRef.current.lower,
       supertrendSeriesRef.current.up, supertrendSeriesRef.current.down,
       tradeLineSeriesRef.current.entry, tradeLineSeriesRef.current.sl,
@@ -1627,6 +1635,10 @@ externalCrosshairTime,
   } | null>(null);
 
   const emaSeriesMapRef = React.useRef<Map<number, ISeriesApi<"Line">>>(new Map());
+  const ribbonSeriesRef = React.useRef<Map<number, ISeriesApi<"Line">>>(new Map());
+  const ribbonModelRef = React.useRef<{key:string; raw:RibbonBar[]; model:RibbonResult} | null>(null);
+  const ribbonRenderedRef = React.useRef<{model:RibbonResult; display:RibbonDisplayBar[]; sourceStep:number; renko:boolean; prec:number; minMove:number; now:number} | null>(null);
+  const ribbonMarkersRef = React.useRef<RibbonMarker[]>([]);
   const bbSeriesRef = React.useRef<{
     upper?: ISeriesApi<"Line">;
     basis?: ISeriesApi<"Line">;
@@ -1969,6 +1981,33 @@ externalCrosshairTime,
       ts.setVisibleLogicalRange?.({ from: to - span, to });
     } catch {}
   }, [rightPadOn]);
+
+  const ribbonLabels = React.useMemo(() => {
+    if (!ribbonEnabled || ribbonSettings.signalMode === "OFF") return [];
+    const chart = chartRef.current, series = candleSeriesRef.current;
+    if (!chart || !series) return [];
+    return ribbonMarkersRef.current.slice(-80).flatMap(m => {
+      const x = chart.timeScale().timeToCoordinate(m.bar.time as UTCTimestamp);
+      const y = series.priceToCoordinate(m.side === "BUY" ? m.bar.low : m.bar.high);
+      if (x == null || y == null || !Number.isFinite(x) || !Number.isFinite(y)) return [];
+      return [{ key: `${m.signalTime}|${m.side}`, x, y: y + (m.side === "BUY" ? (patternsEnabled ? 31 : 12) : (patternsEnabled ? -43 : -25)), side: m.side, availableAt: m.availableAt }];
+    });
+  }, [ribbonEnabled, ribbonSettings.signalMode, patternsEnabled, overlayTick, candles, renko, heikinAshi]);
+
+  const ribbonMtfFrames = React.useMemo<Partial<Record<RibbonTf, ReturnType<typeof computeTrendRibbon>["frames"][number]>>>(() => {
+    if (!ribbonEnabled || !ribbonSettings.dashboard || !ribbonMtf) return {};
+    const now = Date.now()/1000;
+    const out: Partial<Record<RibbonTf, ReturnType<typeof computeTrendRibbon>["frames"][number]>> = {};
+    for (const t of RIBBON_TFS) {
+      const step = RIBBON_SECONDS[t];
+      const data = ribbonMtf[t]?.filter(b => b.time + step <= now) ?? [];
+      try {
+        const last = computeTrendRibbon(data, step, ribbonSettings).frames.at(-1);
+        if (last?.ready) out[t] = last;
+      } catch { /* Missing or malformed snapshots remain blank. */ }
+    }
+    return out;
+  }, [ribbonEnabled, ribbonSettings, ribbonMtf]);
 
   const patternLabels = React.useMemo(() => {
     if (!patternsEnabled) return [] as Array<{
@@ -2617,10 +2656,83 @@ externalCrosshairTime,
     tradeLineSeriesRef.current = { tps: [] };
   }, []);
 
+  const clearRibbon = React.useCallback(() => {
+    const chart = chartRef.current;
+    const changed = ribbonSeriesRef.current.size > 0 || ribbonModelRef.current !== null || ribbonMarkersRef.current.length > 0;
+    if (chart) for (const line of ribbonSeriesRef.current.values()) {
+      try { chart.removeSeries(line); } catch {}
+    }
+    ribbonSeriesRef.current.clear();
+    ribbonModelRef.current = null;
+    ribbonRenderedRef.current = null;
+    ribbonMarkersRef.current = [];
+    if (changed) scheduleOverlayRefresh();
+  }, [scheduleOverlayRefresh]);
+
+  const applyRibbon = React.useCallback((displayed: CandlestickData[], prec: number, minMove: number) => {
+    const chart = chartRef.current;
+    const settings = normalizeRibbonSettings(ribbonSettings);
+    const step = FORMATION_TF_SECONDS[(tf ?? "").toUpperCase()];
+    const sourceStep = renko && renkoCandles.length ? FORMATION_TF_SECONDS[(renkoSourceTf ?? tf ?? "").toUpperCase()] : step;
+    if (!chart || !ribbonEnabled || !step || !sourceStep || !displayed.length || !settings.visibleTfs.includes(tf as RibbonTf)) { clearRibbon(); return; }
+    const now = Date.now()/1000;
+    const key = `${symbol}|${tf}|${JSON.stringify(settings)}`;
+    const raw = rawCacheRef.current.filter(c => Number(c.time) + step <= now);
+    const sameBar = (a: RibbonBar, b: CandlestickData) => a.time === Number(b.time) && a.open === b.open && a.high === b.high && a.low === b.low && a.close === b.close;
+    try {
+      let cache = ribbonModelRef.current;
+      if (!cache || cache.key !== key || cache.raw.length !== raw.length || !cache.raw.every((b,i) => sameBar(b,raw[i]))) {
+        const source = raw.map(b => ({ open:b.open, high:b.high, low:b.low, close:b.close, time:Number(b.time) }));
+        cache = {key, raw:source, model:computeTrendRibbon(source,step,settings)};
+        ribbonModelRef.current = cache;
+      }
+      const previous = ribbonRenderedRef.current;
+      const display = displayed as FormationDisplayBar[];
+      const sameDisplay = previous && previous.model === cache.model && previous.renko === renko && previous.sourceStep === sourceStep && previous.prec === prec && previous.minMove === minMove &&
+        previous.display.length === display.length && previous.display.every((b,i) => {
+          const d = display[i];
+          return b.time === Number(d.time) && b.renkoSourceTime === d.renkoSourceTime && b.renkoForming === d.renkoForming &&
+            (!renko || b.renkoForming || sameBar(b,d)) &&
+            // The currently open Renko source candle becomes eligible when it closes even if there is no new brick.
+            (!renko || (Number(b.renkoSourceTime ?? b.time)+sourceStep <= previous.now) === (Number(d.renkoSourceTime ?? d.time)+sourceStep <= now));
+        });
+      if (sameDisplay) return;
+      const bars: RibbonDisplayBar[] = display.map(b => ({open:b.open,high:b.high,low:b.low,close:b.close,time:Number(b.time),renkoSourceTime:b.renkoSourceTime,renkoForming:b.renkoForming}));
+      const {projection,markers} = projectTrendRibbon(cache.model,bars,step,sourceStep,renko,now);
+      const wanted = new Set<number>([...(settings.showRibbon ? cache.model.periods.map((_,i)=>i) : []), ...(settings.showMain ? [6] : [])]);
+      for (const [i,line] of ribbonSeriesRef.current) if (!wanted.has(i)) {
+        chart.removeSeries(line); ribbonSeriesRef.current.delete(i);
+      }
+      for (const i of wanted) {
+        const main = i === 6;
+        let line = ribbonSeriesRef.current.get(i);
+        const opts = {color:settings.neutralColor,lineWidth:main?settings.mainWidth:1 as const,
+          priceLineVisible:false,lastValueVisible:main&&settings.axisValue,crosshairMarkerVisible:false,
+          priceFormat:{type:"price" as const,precision:prec,minMove}};
+        if (!line) {
+          line = chart.addLineSeries(opts);
+          ribbonSeriesRef.current.set(i,line);
+          if (v6ManualPriceRangeRef.current) line.applyOptions({autoscaleInfoProvider:v6PriceRangeProvider as any});
+        } else line.applyOptions(opts);
+        const paint = (dir:"UP"|"DOWN"|"WAIT") => dir === "UP" ? settings.upColor : dir === "DOWN" ? settings.downColor : settings.neutralColor;
+        const data = projection.map(({bar,frame}) => ({
+          time:bar.time as UTCTimestamp, value: main ? frame.main : frame.values[i],
+          color: main ? paint(frame.mainTrend) : hexToRgba(paint(frame.ribbon),i===0?0.9:i===5?0.40:0.63),
+        }));
+        line.setData(data);
+      }
+      ribbonMarkersRef.current = markers;
+      ribbonRenderedRef.current = {model:cache.model,display:bars,sourceStep,renko,prec,minMove,now};
+      scheduleOverlayRefresh();
+    } catch { clearRibbon(); }
+  }, [symbol, tf, renko, renkoCandles.length, renkoSourceTf, ribbonEnabled, ribbonSettings, clearRibbon, scheduleOverlayRefresh, v6PriceRangeProvider]);
+
+
   const applyIndicators = React.useCallback(
     (safeForChart: CandlestickData[], prec: number, minMove: number) => {
       const chart = chartRef.current;
       if (!chart || !safeForChart.length) return;
+      applyRibbon(safeForChart, prec, minMove);
 
       const want = new Set<number>(effectiveEmaConfigs.map((c) => c.period));
 
@@ -2726,6 +2838,7 @@ externalCrosshairTime,
     [
       bbConfig,
       effectiveEmaConfigs,
+      applyRibbon,
       supertrendEnabled,
       supertrendPeriod,
       supertrendMultiplier,
@@ -3036,6 +3149,10 @@ kineticScroll: {
       } catch {}
 
       bbSeriesRef.current = {};
+      ribbonSeriesRef.current.clear();
+      ribbonModelRef.current = null;
+      ribbonRenderedRef.current = null;
+      ribbonMarkersRef.current = [];
 
       try {
         chart.remove();
@@ -3111,6 +3228,7 @@ kineticScroll: {
       setZoneLabels([]);
       displayCacheRef.current = [];
       formationPlacementsRef.current = [];
+      clearRibbon();
       setFreezeDebug({
         frozen: false,
         entry: null,
@@ -3483,6 +3601,7 @@ kineticScroll: {
     rightPadOn,
     detached,
     applyIndicators,
+    clearRibbon,
     clearTradeLineSeries,
     followLatestBar,
     snapshotLogicalViewport,
@@ -4800,6 +4919,41 @@ kineticScroll: {
               </div>
             </div>
           ) : null}
+
+          {ribbonEnabled && ribbonLabels.length ? (
+            <div className="pointer-events-none absolute inset-0 z-[17] overflow-hidden">
+              {ribbonLabels.map(m => (
+                <div key={m.key} data-ribbon-side={m.side} data-ribbon-confirmed-at={m.availableAt}
+                  className="absolute -translate-x-1/2 whitespace-nowrap rounded-sm border px-1.5 py-0.5 text-[9px] font-bold"
+                  style={{left:m.x,top:m.y,borderColor:m.side==="BUY"?ribbonSettings.upColor:ribbonSettings.downColor,
+                    background:"#0c2032e8",color:m.side==="BUY"?ribbonSettings.upColor:ribbonSettings.downColor}}>
+                  R {m.side}
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {ribbonEnabled && ribbonSettings.dashboard && ribbonSettings.visibleTfs.includes(tf as RibbonTf) && ribbonModelRef.current ? (() => {
+            const m = ribbonModelRef.current.model.frames.at(-1);
+            const text = (value:number|null|undefined) => value==null ? "—" : value.toFixed(1);
+            const shade = (d:string|undefined) => d==="UP"?ribbonSettings.upColor:d==="DOWN"?ribbonSettings.downColor:ribbonSettings.neutralColor;
+            return (
+              <div aria-label="FX Trend Ribbon dashboard" className="pointer-events-none absolute bottom-9 right-[80px] z-[19] w-[180px] rounded-lg border border-sky-400/25 bg-[#081a2ce8] px-2.5 py-2 text-[10px] text-slate-200 shadow-lg">
+                <div className="flex items-center justify-between border-b border-white/10 pb-1 font-bold"><span>FX RIBBON</span><span style={{color:shade(m?.trend)}}>{m?.ready?m.trend:"WARMUP"}</span></div>
+                <div className="mt-1 grid grid-cols-3 gap-1 tabular-nums text-center">
+                  <div className="text-slate-400">RSI<div className="text-slate-100">{text(m?.rsi)}</div></div>
+                  <div className="text-slate-400">ADX<div className="text-slate-100">{text(m?.adx)}</div></div>
+                  <div className="text-slate-400">ATR %<div className="text-slate-100">{m?.atr!=null&&m.close>0?(100*m.atr/m.close).toFixed(2):"—"}</div></div>
+                </div>
+                <div className="mt-1.5 grid grid-cols-2 gap-x-2 gap-y-0.5 border-t border-white/10 pt-1.5">
+                  {RIBBON_TFS.map(t => {
+                    const f = t===tf ? m : ribbonMtfFrames[t];
+                    return <div key={t} className={`flex justify-between ${t===tf?"font-bold":""}`}><span>{t}</span><span style={{color:shade(f?.trend)}}>{f?.ready?f.trend:"—"}</span></div>;
+                  })}
+                </div>
+                <div className="mt-1 text-[9px] text-slate-400">TF: ostatnie dane zamknięte · MTF co 15 min</div>
+              </div>
+            );
+          })() : null}
 
           {patternsEnabled && patternLabels.length ? (
             <div className="pointer-events-none absolute inset-0 z-[18] overflow-hidden">

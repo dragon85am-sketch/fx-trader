@@ -2,6 +2,7 @@
 
 import type { DrawTool } from "@/components/DrawingsLayer";
 import React from "react";
+import { DEFAULT_RIBBON, RIBBON_PRESETS, RIBBON_TFS, normalizeRibbonSettings, type RibbonSettings, type RibbonTf, type RibbonBar } from "@/lib/fx-scanner/trend-ribbon";
 import { DEFAULT_FORMATION_V5, type FormationV5Settings } from "@/lib/fx-scanner/formations-v5";
 import { FX_SCANNER_SYMBOLS } from "@/lib/fx-scanner/symbols";
 import { scoreLiquiditySweep } from "@/lib/fx-scanner/engine";
@@ -2745,6 +2746,22 @@ export default function MarketScannerPage() {
   const [renkoLoading, setRenkoLoading] = React.useState(false);
   const [supertrendEnabled, setSupertrendEnabled] = React.useState(false);
   const [patternsEnabled, setPatternsEnabled] = React.useState(false);
+  const [ribbonEnabled, setRibbonEnabled] = React.useState(false);
+  const [ribbonPanelOpen, setRibbonPanelOpen] = React.useState(false);
+  const [ribbonSettings, setRibbonSettings] = React.useState<RibbonSettings>(() => normalizeRibbonSettings(DEFAULT_RIBBON));
+  const [ribbonLoaded, setRibbonLoaded] = React.useState(false);
+  const [ribbonMtfSnapshot, setRibbonMtfSnapshot] = React.useState<{symbol:string; bars:Partial<Record<RibbonTf, RibbonBar[]>>}>({symbol:"",bars:{}});
+  React.useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("fxtrade:ribbon:settings-v1");
+      if (saved) setRibbonSettings(normalizeRibbonSettings(JSON.parse(saved)));
+    } catch {}
+    setRibbonLoaded(true);
+  }, []);
+  React.useEffect(() => {
+    if (!ribbonLoaded) return;
+    try { window.localStorage.setItem("fxtrade:ribbon:settings-v1", JSON.stringify(ribbonSettings)); } catch {}
+  }, [ribbonSettings, ribbonLoaded]);
   // Experimental only. Always start with the previous, separately verified V2.
   const [formationMode, setFormationMode] = React.useState<"V2" | "V3" | "V5">("V2");
   const [formationV5Settings, setFormationV5Settings] = React.useState<FormationV5Settings>({ ...DEFAULT_FORMATION_V5 });
@@ -3240,7 +3257,7 @@ React.useEffect(() => {
   const settingsPortalHost = typeof document === "undefined" ? null
     : settingsFullscreen ? fullscreenSettingsHost : document.body;
   const indicatorSettingsOpen = emaPanelOpen || bbPanelOpen || renkoPanelOpen
-    || supertrendPanelOpen || targetsPanelOpen || oscillatorMenuOpen || formationSettingsOpen;
+    || supertrendPanelOpen || targetsPanelOpen || oscillatorMenuOpen || formationSettingsOpen || ribbonPanelOpen;
   const closeIndicatorSettings = React.useCallback(() => {
     setEmaPanelOpen(false);
     setBbPanelOpen(false);
@@ -3249,6 +3266,7 @@ React.useEffect(() => {
     setTargetsPanelOpen(false);
     setOscillatorMenuOpen(false);
     setFormationSettingsOpen(false);
+    setRibbonPanelOpen(false);
   }, []);
   React.useLayoutEffect(() => {
     syncFullscreenSettingsDialog(fullscreenSettingsHost, settingsFullscreen && indicatorSettingsOpen);
@@ -3322,6 +3340,7 @@ React.useEffect(() => {
         setSupertrendPanelOpen(false);
         setTargetsPanelOpen(false);
         setOscillatorMenuOpen(false);
+        setRibbonPanelOpen(false);
       }
     };
 
@@ -3857,9 +3876,14 @@ if (closedNow.length) {
       }));
 
       try {
+        const ribbonBars: Partial<Record<RibbonTf, RibbonBar[]>> = {};
         const results = await Promise.allSettled(
           POC_TIMEFRAMES.map(async (pocTf) => {
             const candles = await fetchPocCandles(selectedSymbol, pocTf);
+            const ribbonFetchedAt = Date.now()/1000;
+            ribbonBars[pocTf === "D" ? "D1" : pocTf] = candles
+              .filter(b => Number(b.time) + POC_COINBASE_GRANULARITY[pocTf] <= ribbonFetchedAt)
+              .map(b => ({time:Number(b.time),open:b.open,high:b.high,low:b.low,close:b.close}));
             const poc = calcVolumePoc(candles);
 
             if (poc == null || !candles.length) {
@@ -3879,6 +3903,7 @@ if (closedNow.length) {
         );
 
         if (!alive) return;
+        setRibbonMtfSnapshot({symbol:selectedSymbol,bars:ribbonBars});
 
         const cells = results
           .filter(
@@ -4994,6 +5019,69 @@ if (closedNow.length) {
 >
   <GearIcon />
 </button>
+<button type="button" aria-pressed={ribbonEnabled} onClick={() => setRibbonEnabled(v => !v)}
+  title="FX TRADE Trend Ribbon PRO"
+  className={cn("shrink-0 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-semibold sm:text-sm",ribbonEnabled?FX_GLOW_ON:FX_GLOW_OFF)}>
+  <Waves className="h-3.5 w-3.5"/> RIBBON
+</button>
+<button type="button" aria-label="Ustawienia Trend Ribbon" aria-expanded={ribbonPanelOpen}
+  onClick={() => setRibbonPanelOpen(v => !v)} className={cn(FX_GEAR_BASE,ribbonPanelOpen?FX_GEAR_ON:FX_GEAR_OFF)}><GearIcon/></button>
+{ribbonPanelOpen && settingsPortalHost ? createPortal(
+  <div className="fixed inset-0 z-[11000] flex items-center justify-center bg-[#020b1b]/75 p-3 backdrop-blur-sm" onMouseDown={() => setRibbonPanelOpen(false)}>
+    <div data-fx-settings-scroll role="dialog" aria-modal="true" aria-label="FX TRADE Trend Ribbon PRO" className="max-h-[92dvh] w-full max-w-[500px] overflow-y-auto overscroll-contain rounded-2xl border border-cyan-400/40 bg-[#0b2440] p-4 text-slate-100 shadow-2xl" onMouseDown={e=>e.stopPropagation()}>
+      <div className="flex items-center justify-between border-b border-white/10 pb-3">
+        <div><p className="text-sm font-bold text-cyan-100">FX TREND RIBBON PRO</p><p className="text-xs text-slate-400">Niezależny wskaźnik wykresu</p></div>
+        <button type="button" aria-label="Zamknij ustawienia Ribbon" className="rounded px-2 py-1 hover:bg-white/10" onClick={()=>setRibbonPanelOpen(false)}>✕</button>
+      </div>
+      <div className="mt-3 space-y-3">
+        <label className="flex items-center justify-between gap-3 text-sm">Czułość <span className="flex items-center gap-2"><input type="range" min={1} max={10} value={ribbonSettings.sensitivity} onChange={e=>setRibbonSettings(v=>({...v,sensitivity:Number(e.target.value)}))} className="w-[116px] accent-cyan-400"/><strong className="w-5 text-right tabular-nums">{ribbonSettings.sensitivity}</strong></span></label>
+        <p className="text-xs text-slate-400">Wyższa czułość skraca potwierdzenie i zmniejsza wymagany rozstęp EMA.</p>
+        <label className="flex items-center justify-between gap-3 text-sm">Sygnały
+          <select className="rounded border border-white/15 bg-[#071b30] px-2 py-1" value={ribbonSettings.signalMode} onChange={e=>setRibbonSettings(v=>({...v,signalMode:e.target.value as RibbonSettings["signalMode"]}))}>
+            <option value="ALL">BUY + SELL</option><option value="BUY">Tylko BUY</option><option value="SELL">Tylko SELL</option><option value="OFF">Wyłączone</option>
+          </select>
+        </label>
+        <label className="flex items-center justify-between gap-3 text-sm">Zestaw EMA
+          <select className="rounded border border-white/15 bg-[#071b30] px-2 py-1 text-xs" value={ribbonSettings.preset} onChange={e=>setRibbonSettings(v=>({...v,preset:e.target.value as RibbonSettings["preset"]}))}>
+            {Object.entries(RIBBON_PRESETS).map(([k,periods])=><option key={k} value={k}>{k==="FAST"?"Szybki":k==="SLOW"?"Wolny":"Standard"} · {periods.join("/")}</option>)}
+          </select>
+        </label>
+        <div className="grid gap-2 border-t border-white/10 pt-3 sm:grid-cols-2">
+          {([["showRibbon","Wstęga EMA"],["showMain","Linia trendu"],["dashboard","Dashboard MTF"],["mainFilter","Filtr średniej"],["adxFilter","Filtr ADX"],["axisValue","Wartość EMA na osi"]] as const).map(([key,label])=>(
+            <label key={key} className="flex items-center gap-2 rounded-md bg-[#081a2d] px-2 py-2 text-xs"><input type="checkbox" className="accent-cyan-400" checked={ribbonSettings[key]} onChange={e=>setRibbonSettings(v=>({...v,[key]:e.target.checked}))}/>{label}</label>
+          ))}
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <label className="text-xs text-slate-300">Okres głównej EMA
+            <input type="number" min={10} max={300} key={ribbonSettings.mainPeriod} defaultValue={ribbonSettings.mainPeriod} className="mt-1 w-full rounded border border-white/15 bg-[#071b30] px-2 py-1.5"
+              onBlur={e=>{const value=Number(e.currentTarget.value);const next=normalizeRibbonSettings({...ribbonSettings,mainPeriod:value||ribbonSettings.mainPeriod}).mainPeriod;e.currentTarget.value=String(next);setRibbonSettings(v=>({...v,mainPeriod:next}));}} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}/>
+          </label>
+          <label className="text-xs text-slate-300">Minimalny ADX
+            <input type="number" min={10} max={50} key={ribbonSettings.adxMin} defaultValue={ribbonSettings.adxMin} className="mt-1 w-full rounded border border-white/15 bg-[#071b30] px-2 py-1.5"
+              onBlur={e=>{const value=Number(e.currentTarget.value);const next=normalizeRibbonSettings({...ribbonSettings,adxMin:value||ribbonSettings.adxMin}).adxMin;e.currentTarget.value=String(next);setRibbonSettings(v=>({...v,adxMin:next}));}} onKeyDown={e=>{if(e.key==="Enter")e.currentTarget.blur();}}/>
+          </label>
+        </div>
+        <div className="grid grid-cols-3 gap-2 border-t border-white/10 pt-3">
+          {([["upColor","Wzrost"],["downColor","Spadek"],["neutralColor","Neutralny"]] as const).map(([key,label])=>(
+            <label key={key} className="flex flex-col gap-1 text-xs">{label}<input type="color" className="h-8 w-full rounded bg-[#071b30]" value={ribbonSettings[key]} onChange={e=>setRibbonSettings(v=>({...v,[key]:e.target.value}))}/></label>
+          ))}
+        </div>
+        <label className="flex items-center justify-between text-xs">Grubość linii trendu
+          <select value={ribbonSettings.mainWidth} onChange={e=>setRibbonSettings(v=>normalizeRibbonSettings({...v,mainWidth:Number(e.target.value) as 2|3|4}))} className="rounded border border-white/15 bg-[#071b30] px-2 py-1">
+            {[2,3,4].map(n=><option key={n} value={n}>{n} px</option>)}
+          </select>
+        </label>
+        <div className="border-t border-white/10 pt-3">
+          <p className="mb-2 text-xs font-bold text-slate-300">Widoczność na interwałach</p>
+          <div className="flex flex-wrap gap-1.5">{RIBBON_TFS.map(t=><label key={t} className="flex items-center gap-1 rounded bg-[#071b30] px-2 py-1 text-xs"><input type="checkbox" className="accent-cyan-400" checked={ribbonSettings.visibleTfs.includes(t)} onChange={e=>setRibbonSettings(v=>({...v,visibleTfs:e.target.checked?[...v.visibleTfs,t]:v.visibleTfs.filter(x=>x!==t)}))}/>{t}</label>)}</div>
+        </div>
+        <div className="flex justify-between border-t border-white/10 pt-3">
+          <button type="button" onClick={()=>setRibbonSettings(normalizeRibbonSettings(DEFAULT_RIBBON))} className="rounded-lg border border-white/15 px-3 py-2 text-xs hover:bg-white/10">Domyślne</button>
+          <button type="button" onClick={()=>{setRibbonEnabled(true);setRibbonPanelOpen(false);}} className="rounded-lg bg-cyan-600 px-4 py-2 text-xs font-bold text-white">Włącz / zamknij</button>
+        </div>
+      </div>
+    </div>
+  </div>,settingsPortalHost) : null}
 {emaPanelOpen && settingsPortalHost ? createPortal(
   <div className="fixed inset-0 z-[11000] flex items-center justify-center bg-[#020b1b]/75 p-3 backdrop-blur-sm" onMouseDown={() => setEmaPanelOpen(false)}>
     <div data-fx-settings-scroll role="dialog" aria-modal="true" aria-label="EMA SETTINGS" className="max-h-[92dvh] w-full max-w-[440px] overflow-y-auto overscroll-contain rounded-3xl border border-cyan-400/40 bg-[linear-gradient(180deg,#103e70,#071b36)] p-5 shadow-[0_24px_80px_rgba(0,0,0,.7),0_0_24px_rgba(14,165,233,.2)]" onMouseDown={(e) => e.stopPropagation()}>
@@ -5759,6 +5847,9 @@ if (closedNow.length) {
                   supertrendDownBackground={supertrendSettings.downBackground}
                   supertrendUpColor={supertrendSettings.upColor}
                   supertrendDownColor={supertrendSettings.downColor}
+                  ribbonEnabled={ribbonEnabled && ribbonSettings.visibleTfs.includes(tf)}
+                  ribbonSettings={ribbonSettings}
+                  ribbonMtf={ribbonMtfSnapshot.symbol.toUpperCase()===selected.symbol.toUpperCase()?ribbonMtfSnapshot.bars:undefined}
                   patternsEnabled={patternsEnabled}
                   formationMode={!formationV3Available && formationMode === "V3" ? "V2" : formationMode}
                   formationV5Settings={formationV5Settings}
