@@ -4988,9 +4988,8 @@ kineticScroll: {
               {formationFvgModel.labels.map(m=>(
                 <div key={`${m.time}|${m.side}`} data-fvg-signal-time={m.time} data-fvg-side={m.side} data-fvg-kind={m.kind}
                   className="absolute -translate-x-1/2 whitespace-nowrap rounded-sm border px-1.5 py-0.5 text-[9px] font-black"
-                  style={{left:m.x,top:m.y,borderColor:m.side==="BUY"?"#34d399":"#fb7185",
-                    background:m.side==="BUY"?"#064e3b":"#881337",color:m.side==="BUY"?"#a7f3d0":"#ffe4e6"}}>
-                  FVG {m.side}
+                  style={{left:m.x,top:m.y,borderColor:"#fde047", background:"#facc15", color:"#0f172a"}}>
+                  {m.side}
                 </div>
               ))}
             </div>
