@@ -137,7 +137,7 @@ export const V2_FVG_BOX_BARS = 6;
 export const V2_FVG_REACTION_BARS = 30;
 export const V2_FVG_DISPLAY_BARS = 500;
 export const V2_FVG_INPUT_BARS = V2_FVG_DISPLAY_BARS + V2_FVG_REACTION_BARS + 2;
-export type V2FvgReactionKind = "REJECTION" | "BREAK";
+export type V2FvgReactionKind = "REJECTION" | "BREAK" | "CONTINUATION";
 export type V2FvgBox = V2Fvg & {startTime:number; reactionSide?:Side; reactionKind?:V2FvgReactionKind; reactionTime?:number};
 export type V2FvgReaction = {time:number;zoneTime:number;side:Side;kind:V2FvgReactionKind;low:number;high:number};
 export type V2FvgReactionResult = {boxes:V2FvgBox[];signals:V2FvgReaction[]};
@@ -145,7 +145,8 @@ export function detectV2FvgReactions(bars:readonly V2Bar[],step:number):V2FvgRea
   if(!(step>0)||bars.length<3)return {boxes:[],signals:[]};
   const from=Math.max(0,bars.length-V2_FVG_INPUT_BARS);
   const cutoff=Math.max(0,bars.length-V2_FVG_DISPLAY_BARS);
-  type Active={box:V2FvgBox;index:number;lastCorrection:number;testIndex:number;trigger:number};
+  type Active={box:V2FvgBox;index:number;lastCorrection:number;testIndex:number;trigger:number;
+    touched:boolean;impulseExtreme:number;shallowIndex:number;shallowTrigger:number};
   let active:Active[]=[];
   const reacted:V2FvgBox[]=[],signals:V2FvgReaction[]=[];
   for(let i=from;i<bars.length;i++){
@@ -153,6 +154,13 @@ export function detectV2FvgReactions(bars:readonly V2Bar[],step:number):V2FvgRea
     // Do not infer price movement through missing market intervals.
     if(!prev||c.time-prev.time!==step)active=[];
     const keep:Active[]=[], events:V2FvgReaction[]=[];
+    // Only the most recent valid zone per direction can start a no-touch
+    // continuation. Older zones still support actual retests.
+    const latest=new Map<Side,Active>();
+    for(const z of active){
+      const s=z.box.side==="BUY"?1:-1,far=s===1?z.box.low:z.box.high;
+      if(i-z.index<=V2_FVG_REACTION_BARS&&s*(c.close-far)>0)latest.set(z.box.side,z);
+    }
     for(const z of active){
       const f=z.box, s=f.side==="BUY"?1:-1;
       if(i-z.index>V2_FVG_REACTION_BARS)continue;
@@ -181,12 +189,42 @@ export function detectV2FvgReactions(bars:readonly V2Bar[],step:number):V2FvgRea
       if(z.testIndex<0&&touches&&s*(prev.close-near)>=0&&i-z.lastCorrection<=3){
         z.testIndex=i;z.trigger=s===1?c.high:c.low;
       }
+
+      // Shallow correction: stays entirely outside the FVG on its trend
+      // side, then resumes through the prior impulse extreme on a later
+      // directional close. A wick through that level is not confirmation.
+      const outside=s===1?c.low>near:c.high<near;
+      const extreme=s===1?c.high:c.low;
+      if(!outside){z.touched=true;z.shallowIndex=-1;z.shallowTrigger=NaN;}
+      if(!z.touched&&outside){
+        const eligible=latest.get(f.side)===z;
+        if(!eligible||(z.shallowIndex>=0&&i-z.shallowIndex>3)){
+          z.shallowIndex=-1;z.shallowTrigger=NaN;
+        }
+        const continuation=eligible&&z.shallowIndex>=0&&i>z.shallowIndex&&
+          s*(c.close-c.open)>0&&s*(c.close-prev.close)>0&&
+          s*(c.close-z.shallowTrigger)>0;
+        if(continuation){
+          const side=f.side,kind="CONTINUATION" as const;
+          reacted.push({...f,reactionSide:side,reactionKind:kind,reactionTime:c.time});
+          events.push({time:c.time,zoneTime:f.time,side,kind,low:f.low,high:f.high});
+          continue;
+        }
+        // Freeze the extreme known at the first corrective close, including
+        // its wick. No future pivot information is used.
+        if(eligible&&z.shallowIndex<0&&toward){
+          z.shallowIndex=i;
+          z.shallowTrigger=s===1?Math.max(z.impulseExtreme,extreme):Math.min(z.impulseExtreme,extreme);
+        }
+        z.impulseExtreme=s===1?Math.max(z.impulseExtreme,extreme):Math.min(z.impulseExtreme,extreme);
+      }
       keep.push(z);
     }
     active=keep;
     // At most one visual FVG signal per candle. Mixed directions cancel.
     if(events.length&&events.every(e=>e.side===events[0].side)){
-      const event=events[events.length-1];
+      // Real contact takes precedence if both variants confirm together.
+      const event=[...events].reverse().find(e=>e.kind==="REJECTION")??events[events.length-1];
       if(i>=cutoff)signals.push(event);
     }
     // A new FVG is only known at the close of its third candle. It cannot
@@ -197,7 +235,8 @@ export function detectV2FvgReactions(bars:readonly V2Bar[],step:number):V2FvgRea
     let box:V2FvgBox|undefined;
     if(c.low>a.high&&b.close>b.open)box={time:c.time,startTime:a.time,side:"BUY",low:a.high,high:c.low};
     else if(c.high<a.low&&b.close<b.open)box={time:c.time,startTime:a.time,side:"SELL",low:c.high,high:a.low};
-    if(box)active.push({box,index:i,lastCorrection:-Infinity,testIndex:-1,trigger:NaN});
+    if(box)active.push({box,index:i,lastCorrection:-Infinity,testIndex:-1,trigger:NaN,
+      touched:false,impulseExtreme:box.side==="BUY"?c.high:c.low,shallowIndex:-1,shallowTrigger:NaN});
   }
   const cutoffTime=bars[cutoff].time;
   const boxes=[...reacted,...active.map(z=>z.box)]
