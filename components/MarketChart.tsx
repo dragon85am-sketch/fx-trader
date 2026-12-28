@@ -5,7 +5,7 @@
 import React from "react";
 import { DEFAULT_RIBBON, RIBBON_TFS, RIBBON_SECONDS, computeTrendRibbon, projectTrendRibbon, normalizeRibbonSettings, type RibbonSettings, type RibbonBar, type RibbonResult, type RibbonMarker, type RibbonDisplayBar, type RibbonTf } from "../lib/fx-scanner/trend-ribbon";
 import { DEFAULT_FORMATION_V5, detectFormationV5, projectV5Renko, type FormationV5Settings, type FormationV5Signal } from "../lib/fx-scanner/formations-v5";
-import { DEFAULT_FORMATION_V2, detectFormationV2, detectV2Fvg, type V2Settings, type V2Fvg } from "../lib/fx-scanner/formations-v2";
+import { DEFAULT_FORMATION_V2, detectFormationV2, detectV2FvgReactions, V2_FVG_INPUT_BARS, V2_FVG_BOX_BARS, type V2Settings, type V2FvgReactionResult } from "../lib/fx-scanner/formations-v2";
 import { chartSyncKey, type OscillatorChartSnapshot, type SyncCandle } from "./oscillator-chart-sync";
 import DrawingsLayer, { type DrawTool, type TradeZoneCanvasSpec } from "./DrawingsLayer";
 import {
@@ -2015,32 +2015,50 @@ externalCrosshairTime,
     return out;
   }, [ribbonEnabled, ribbonSettings, ribbonMtf]);
 
-  const formationFvgCacheRef = React.useRef<{key:string;bars:CandlestickData[];zones:V2Fvg[]} | null>(null);
-  const formationFvgRects = React.useMemo(() => {
+  const formationFvgCacheRef = React.useRef<{key:string;bars:CandlestickData[];result:V2FvgReactionResult} | null>(null);
+  const formationFvgModel = React.useMemo(() => {
+    const empty={rects:[],labels:[]};
     if (!patternsEnabled || renko || !formationV2Settings.fvg || formationMode === "V5" ||
-        (formationMode === "V3" && (tf === "M1" || tf === "M5"))) return [];
+        (formationMode === "V3" && (tf === "M1" || tf === "M5"))) return empty;
     const chart=chartRef.current, series=candleSeriesRef.current, step=FORMATION_TF_SECONDS[tf ?? ""];
-    if(!chart || !series || !step) return [];
+    if(!chart || !series || !step) return empty;
     try {
-      const closed=closedFormationCandles(rawCacheRef.current,tf).slice(-500);
-      if(closed.length<3) return [];
+      const closed=closedFormationCandles(rawCacheRef.current,tf).slice(-V2_FVG_INPUT_BARS);
+      if(closed.length<3) return empty;
       const key=`${symbol}|${tf}`,cached=formationFvgCacheRef.current;
-      const zones=cached && cached.key===key && cached.bars.length===closed.length && cached.bars.every((b,i)=>b===closed[i])
-        ? cached.zones : detectV2Fvg(closed.map(b=>({...b,time:Number(b.time)})),step);
-      formationFvgCacheRef.current={key,bars:closed,zones};
+      const result=cached && cached.key===key && cached.bars.length===closed.length && cached.bars.every((b,i)=>b===closed[i])
+        ? cached.result : detectV2FvgReactions(closed.map(b=>({...b,time:Number(b.time)})),step);
+      formationFvgCacheRef.current={key,bars:closed,result};
       const scale=chart.timeScale(), width=scale.width();
       const paneHeight=Math.max(0,(containerRef.current?.clientHeight ?? height)-scale.height());
-      const last=displayCacheRef.current.at(-1);
-      const end=last?scale.timeToCoordinate(last.time as UTCTimestamp):null;
-      if(end==null||width<=0||paneHeight<=0)return [];
-      return zones.flatMap(z=>{
-        const start=scale.timeToCoordinate(z.time as UTCTimestamp),top=series.priceToCoordinate(z.high),bottom=series.priceToCoordinate(z.low);
-        if(start==null||top==null||bottom==null||![start,end,top,bottom].every(Number.isFinite))return [];
-        const x=Math.max(0,start), right=Math.min(width,Math.max(start+4,end+4)),y=Math.max(0,Math.min(top,bottom)),y2=Math.min(paneHeight,Math.max(top,bottom));
-        return right>x&&y2>y?[{...z,x,y,w:right-x,h:y2-y}]:[];
+      const spacing=Number(scale.options().barSpacing);
+      if(!Number.isFinite(spacing)||spacing<=0||width<=0||paneHeight<=0)return empty;
+      // Fixed-width boxes are anchored to the first of the three FVG candles.
+      // Zoom naturally scales their six-bar width; a later price tick never extends a box.
+      const rects=result.boxes.flatMap(z=>{
+        const anchor=scale.timeToCoordinate(z.startTime as UTCTimestamp);
+        const top=series.priceToCoordinate(z.high),bottom=series.priceToCoordinate(z.low);
+        if(anchor==null||top==null||bottom==null||![anchor,top,bottom].every(Number.isFinite))return [];
+        const start=anchor-spacing/2,end=start+V2_FVG_BOX_BARS*spacing;
+        const x=Math.max(0,start),right=Math.min(width,end),y=Math.max(0,Math.min(top,bottom)),y2=Math.min(paneHeight,Math.max(top,bottom));
+        return right>x&&y2>y?[{...z,x,y,w:right-x,h:y2-y,colorSide:z.reactionKind==="BREAK"&&z.reactionSide?z.reactionSide:z.side}]:[];
       });
-    } catch { return []; }
-  }, [patternsEnabled, formationV2Settings, formationMode, renko, tf, symbol, height, candles, overlayTick]);
+      const display=new Map(displayCacheRef.current.slice(-V2_FVG_INPUT_BARS-1).map(b=>[Number(b.time),b]));
+      const labels=result.signals.flatMap(s=>{
+        const bar=display.get(s.time);
+        if(!bar)return [];
+        const x=scale.timeToCoordinate(bar.time as UTCTimestamp);
+        const y0=series.priceToCoordinate(Number(s.side==="BUY"?bar.low:bar.high));
+        if(x==null||y0==null||![x,y0].every(Number.isFinite)||x<0||x>width||y0<0||y0>paneHeight)return [];
+        const pattern=formationPlacementsRef.current.some(({signal,bar})=>Number(bar.time)===s.time&&signal.side===s.side);
+        const ribbon=ribbonEnabled&&ribbonMarkersRef.current.some(m=>Number(m.bar.time)===s.time&&m.side===s.side);
+        const offset=pattern||ribbon?(pattern&&ribbon?49:33):12;
+        const y=Math.max(0,Math.min(paneHeight-16,Number(y0)+(s.side==="BUY"?offset:-offset-15)));
+        return [{...s,x:Number(x),y}];
+      });
+      return {rects,labels};
+    } catch { return empty; }
+  }, [patternsEnabled, formationV2Settings, formationMode, renko, tf, symbol, height, candles, overlayTick, ribbonEnabled]);
 
   const patternLabels = React.useMemo(() => {
     if (!patternsEnabled) return [] as Array<{
@@ -4953,17 +4971,29 @@ kineticScroll: {
             </div>
           ) : null}
 
-          {formationFvgRects.length ? (
-            <svg className="pointer-events-none absolute inset-0 z-[5] h-full w-full overflow-hidden" aria-label="Aktywne strefy FVG">
-              {formationFvgRects.map(z=>(
-                <g key={`${z.time}|${z.side}`} data-fvg-side={z.side}>
-                  <rect x={z.x} y={z.y} width={z.w} height={z.h}
-                    fill={z.side==="BUY"?"rgba(45,212,191,0.12)":"rgba(251,113,133,0.12)"}
-                    stroke={z.side==="BUY"?"#2dd4bf":"#fb7185"} strokeOpacity=".7" strokeDasharray="4 3"/>
-                  {z.w>=35 && z.h>=12 ? <text x={z.x+4} y={z.y+10} fill={z.side==="BUY"?"#5eead4":"#fda4af"} fontSize="9">FVG</text> : null}
+          {formationFvgModel.rects.length ? (
+            <svg className="pointer-events-none absolute inset-0 z-[5] h-full w-full overflow-hidden" aria-label="Kompaktowe strefy FVG">
+              {formationFvgModel.rects.map(z=>(
+                <g key={`${z.time}|${z.side}`} data-fvg-side={z.side} data-fvg-reaction={z.reactionKind}>
+                  <rect x={z.x} y={z.y} width={z.w} height={z.h} rx="2"
+                    fill={z.colorSide==="BUY"?"rgba(45,212,191,0.16)":"rgba(251,113,133,0.16)"}
+                    stroke={z.colorSide==="BUY"?"#2dd4bf":"#fb7185"} strokeOpacity=".85" strokeDasharray={z.reactionKind==="BREAK"?"4 3":undefined}/>
+                  {z.w>=27 && z.h>=12 ? <text x={z.x+3} y={z.y+10} fill={z.colorSide==="BUY"?"#5eead4":"#fda4af"} fontSize="9">FVG</text> : null}
                 </g>
               ))}
             </svg>
+          ) : null}
+          {formationFvgModel.labels.length ? (
+            <div className="pointer-events-none absolute inset-0 z-[18] overflow-hidden" aria-label="Sygnały FVG">
+              {formationFvgModel.labels.map(m=>(
+                <div key={`${m.time}|${m.side}`} data-fvg-signal-time={m.time} data-fvg-side={m.side} data-fvg-kind={m.kind}
+                  className="absolute -translate-x-1/2 whitespace-nowrap rounded-sm border px-1.5 py-0.5 text-[9px] font-black"
+                  style={{left:m.x,top:m.y,borderColor:m.side==="BUY"?"#34d399":"#fb7185",
+                    background:m.side==="BUY"?"#064e3b":"#881337",color:m.side==="BUY"?"#a7f3d0":"#ffe4e6"}}>
+                  FVG {m.side}
+                </div>
+              ))}
+            </div>
           ) : null}
           {ribbonEnabled && ribbonLabels.length ? (
             <div className="pointer-events-none absolute inset-0 z-[17] overflow-hidden">

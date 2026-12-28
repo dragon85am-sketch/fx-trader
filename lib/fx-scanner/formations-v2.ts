@@ -130,3 +130,73 @@ export function detectV2Fvg(bars:readonly V2Bar[],step:number):V2Fvg[]{
   }
   return zones.slice(-30);
 }
+
+// Compact FVG reaction detector, independent from trend/pin-bar and AUTO 4/4.
+// Inputs must be chronological, completed, real OHLC candles.
+export const V2_FVG_BOX_BARS = 6;
+export const V2_FVG_REACTION_BARS = 30;
+export const V2_FVG_DISPLAY_BARS = 500;
+export const V2_FVG_INPUT_BARS = V2_FVG_DISPLAY_BARS + V2_FVG_REACTION_BARS + 2;
+export type V2FvgReactionKind = "REJECTION" | "BREAK";
+export type V2FvgBox = V2Fvg & {startTime:number; reactionSide?:Side; reactionKind?:V2FvgReactionKind; reactionTime?:number};
+export type V2FvgReaction = {time:number;zoneTime:number;side:Side;kind:V2FvgReactionKind;low:number;high:number};
+export type V2FvgReactionResult = {boxes:V2FvgBox[];signals:V2FvgReaction[]};
+export function detectV2FvgReactions(bars:readonly V2Bar[],step:number):V2FvgReactionResult {
+  if(!(step>0)||bars.length<3)return {boxes:[],signals:[]};
+  const from=Math.max(0,bars.length-V2_FVG_INPUT_BARS);
+  const cutoff=Math.max(0,bars.length-V2_FVG_DISPLAY_BARS);
+  type Active={box:V2FvgBox;index:number;lastTouch:number};
+  let active:Active[]=[];
+  const reacted:V2FvgBox[]=[],signals:V2FvgReaction[]=[];
+  for(let i=from;i<bars.length;i++){
+    const c=bars[i],prev=bars[i-1];
+    // Do not infer price movement through missing market intervals.
+    if(!prev||c.time-prev.time!==step)active=[];
+    const keep:Active[]=[], events:V2FvgReaction[]=[];
+    for(const z of active){
+      const f=z.box;
+      if(i-z.index>V2_FVG_REACTION_BARS)continue;
+      if(c.low<=f.high&&c.high>=f.low)z.lastTouch=i;
+      const touched=i-z.lastTouch<=2;
+      const bullish=c.close>c.open,bearish=c.close<c.open;
+      const below=c.close<f.low,above=c.close>f.high;
+      const broken=f.side==="BUY"?below:above;
+      let side:Side|undefined,kind:V2FvgReactionKind|undefined;
+      if(broken){
+        // A wick alone does not break the gap; a directional closing price does.
+        // If a price gap skips the zone without trading in it, invalidate silently.
+        if(touched&&(f.side==="BUY"?bearish:bullish)){
+          side=f.side==="BUY"?"SELL":"BUY"; kind="BREAK";
+        }
+      } else if(touched&&((f.side==="BUY"&&above&&bullish)||(f.side==="SELL"&&below&&bearish))){
+        side=f.side;kind="REJECTION";
+      }
+      if(side&&kind){
+        const resolved:V2FvgBox={...f,reactionSide:side,reactionKind:kind,reactionTime:c.time};
+        reacted.push(resolved);
+        events.push({time:c.time,zoneTime:f.time,side,kind,low:f.low,high:f.high});
+        continue;
+      }
+      if(!broken)keep.push(z);
+    }
+    active=keep;
+    // At most one visual FVG signal per candle. Mixed directions cancel.
+    if(events.length&&events.every(e=>e.side===events[0].side)){
+      const event=events[events.length-1];
+      if(i>=cutoff)signals.push(event);
+    }
+    // A new FVG is only known at the close of its third candle. It cannot
+    // produce a reaction on that same candle.
+    if(i<from+2)continue;
+    const a=bars[i-2],b=bars[i-1];
+    if(b.time-a.time!==step||c.time-b.time!==step)continue;
+    let box:V2FvgBox|undefined;
+    if(c.low>a.high&&b.close>b.open)box={time:c.time,startTime:a.time,side:"BUY",low:a.high,high:c.low};
+    else if(c.high<a.low&&b.close<b.open)box={time:c.time,startTime:a.time,side:"SELL",low:c.high,high:a.low};
+    if(box)active.push({box,index:i,lastTouch:-Infinity});
+  }
+  const cutoffTime=bars[cutoff].time;
+  const boxes=[...reacted,...active.map(z=>z.box)]
+    .filter(z=>z.time>=cutoffTime).sort((a,b)=>a.time-b.time).slice(-30);
+  return {boxes,signals:signals.slice(-40)};
+}
