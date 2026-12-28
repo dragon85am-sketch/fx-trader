@@ -131,7 +131,7 @@ export function detectV2Fvg(bars:readonly V2Bar[],step:number):V2Fvg[]{
   return zones.slice(-30);
 }
 
-// Compact FVG reaction detector, independent from trend/pin-bar and AUTO 4/4.
+// Compact FVG retest detector, independent from trend/pin-bar and AUTO 4/4.
 // Inputs must be chronological, completed, real OHLC candles.
 export const V2_FVG_BOX_BARS = 6;
 export const V2_FVG_REACTION_BARS = 30;
@@ -145,7 +145,7 @@ export function detectV2FvgReactions(bars:readonly V2Bar[],step:number):V2FvgRea
   if(!(step>0)||bars.length<3)return {boxes:[],signals:[]};
   const from=Math.max(0,bars.length-V2_FVG_INPUT_BARS);
   const cutoff=Math.max(0,bars.length-V2_FVG_DISPLAY_BARS);
-  type Active={box:V2FvgBox;index:number;lastTouch:number};
+  type Active={box:V2FvgBox;index:number;lastCorrection:number;testIndex:number;trigger:number};
   let active:Active[]=[];
   const reacted:V2FvgBox[]=[],signals:V2FvgReaction[]=[];
   for(let i=from;i<bars.length;i++){
@@ -154,30 +154,34 @@ export function detectV2FvgReactions(bars:readonly V2Bar[],step:number):V2FvgRea
     if(!prev||c.time-prev.time!==step)active=[];
     const keep:Active[]=[], events:V2FvgReaction[]=[];
     for(const z of active){
-      const f=z.box;
+      const f=z.box, s=f.side==="BUY"?1:-1;
       if(i-z.index>V2_FVG_REACTION_BARS)continue;
-      if(c.low<=f.high&&c.high>=f.low)z.lastTouch=i;
-      const touched=i-z.lastTouch<=2;
-      const bullish=c.close>c.open,bearish=c.close<c.open;
-      const below=c.close<f.low,above=c.close>f.high;
-      const broken=f.side==="BUY"?below:above;
-      let side:Side|undefined,kind:V2FvgReactionKind|undefined;
-      if(broken){
-        // A wick alone does not break the gap; a directional closing price does.
-        // If a price gap skips the zone without trading in it, invalidate silently.
-        if(touched&&(f.side==="BUY"?bearish:bullish)){
-          side=f.side==="BUY"?"SELL":"BUY"; kind="BREAK";
-        }
-      } else if(touched&&((f.side==="BUY"&&above&&bullish)||(f.side==="SELL"&&below&&bearish))){
-        side=f.side;kind="REJECTION";
-      }
-      if(side&&kind){
+      const near=s===1?f.high:f.low, far=s===1?f.low:f.high;
+      // A full close through the far edge invalidates the gap. No inverse signal.
+      if(s*(c.close-far)<=0)continue;
+      const toward=s*(c.close-c.open)<0&&s*(c.close-prev.close)<0;
+      if(toward)z.lastCorrection=i;
+      const touches=c.low<=f.high&&c.high>=f.low;
+      const confirms=z.testIndex>=0&&i>z.testIndex&&i-z.testIndex<=3&&
+        s*(c.close-c.open)>0&&s*(c.close-prev.close)>0&&
+        s*(c.close-near)>0&&s*(c.close-z.trigger)>0;
+      if(confirms){
+        const side=f.side,kind="REJECTION" as const;
         const resolved:V2FvgBox={...f,reactionSide:side,reactionKind:kind,reactionTime:c.time};
         reacted.push(resolved);
         events.push({time:c.time,zoneTime:f.time,side,kind,low:f.low,high:f.high});
         continue;
       }
-      if(!broken)keep.push(z);
+      // Retest must be a pullback from the correct side, with a recent
+      // counter-direction candle. Freeze the retest extreme on contact.
+      // Confirmation is on a different closed candle, not the touch itself.
+      if(z.testIndex>=0&&i-z.testIndex>=3){
+        z.testIndex=-1;z.trigger=NaN;
+      }
+      if(z.testIndex<0&&touches&&s*(prev.close-near)>=0&&i-z.lastCorrection<=3){
+        z.testIndex=i;z.trigger=s===1?c.high:c.low;
+      }
+      keep.push(z);
     }
     active=keep;
     // At most one visual FVG signal per candle. Mixed directions cancel.
@@ -193,7 +197,7 @@ export function detectV2FvgReactions(bars:readonly V2Bar[],step:number):V2FvgRea
     let box:V2FvgBox|undefined;
     if(c.low>a.high&&b.close>b.open)box={time:c.time,startTime:a.time,side:"BUY",low:a.high,high:c.low};
     else if(c.high<a.low&&b.close<b.open)box={time:c.time,startTime:a.time,side:"SELL",low:c.high,high:a.low};
-    if(box)active.push({box,index:i,lastTouch:-Infinity});
+    if(box)active.push({box,index:i,lastCorrection:-Infinity,testIndex:-1,trigger:NaN});
   }
   const cutoffTime=bars[cutoff].time;
   const boxes=[...reacted,...active.map(z=>z.box)]

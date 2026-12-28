@@ -5739,7 +5739,7 @@ if (closedNow.length) {
                             ["adx","ADX ≥ 20 + przewaga DI ≥ 3 (kontynuacja)"],
                             ["sweep","Liquidity Sweep (reversal)"],
                             ["choch","CHoCH (reversal)"],
-                            ["fvg","Detector FVG (BUY / SELL)"],
+                            ["fvg","Detector FVG (Retest PRO)"],
                           ] as const).map(([key,label]) => (
                             <label key={key} className="flex items-center justify-between gap-3 border-b border-white/10 py-2 text-sm">
                               <span>{label}</span>
@@ -5747,7 +5747,7 @@ if (closedNow.length) {
                                 onChange={e => setFormationV2Draft(v => ({...v, [key]:e.target.checked}))}/>
                             </label>
                           ))}
-                          <p className="mt-3 text-xs text-slate-300">Tylko zamknięte świece OHLC. FVG: box 6 świec, reakcja do 30 świec. Oddzielne sygnały wizualne, bez automatycznych stref wejścia. Ustawienia Renko pozostają osobne.</p>
+                          <p className="mt-3 text-xs text-slate-300">Tylko zamknięte świece OHLC. FVG: korekta do boxa i osobna świeca potwierdzająca wybicie ekstremum retestu do 3 świec. Przebicie boxa unieważnia strefę. Oddzielne sygnały wizualne. Renko pozostaje osobne.</p>
                           {formationV2Error && <p role="alert" className="mt-2 text-xs text-rose-300">{formationV2Error}</p>}
                           <div className="mt-3 flex items-center justify-between gap-2">
                             <button type="button" className="rounded border border-sky-400/40 px-3 py-1.5 text-xs" onClick={() => setFormationV2Draft({...DEFAULT_FORMATION_V2})}>Przywróć domyślne</button>
